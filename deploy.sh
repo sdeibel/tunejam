@@ -38,17 +38,22 @@ echo ""
 
 # ── Pull data repo ───────────────────────────────────────────
 
+# Data edits made on the server are committed first (see
+# data_pull_keeping_edits in data-preserve.sh), and fixperms runs before
+# that so maint owns, and can read, the files apache created.
+
+PYTHON=/home/maint/music/bin/python2.7
 DATA_DIR="$(dirname "$SCRIPT_DIR")/data"
 if [ -d "$DATA_DIR/.git" ]; then
   if [ "$TEST_MODE" = true ]; then
-    echo "# Would backup ignored runtime files, git -C $DATA_DIR pull, then restore"
+    echo "# Would fix permissions, commit pending data edits (data-commit.sh),"
+    echo "# backup ignored runtime files, git -C $DATA_DIR pull --rebase,"
+    echo "# push the rebased commits, then restore"
   else
+    sudo -- "$PYTHON" -E -s -B "$SCRIPT_DIR/website/fixperms.py" --quiet
     echo "Pulling data repo changes..."
     DATA_BAK="$(data_preserve_backup "$DATA_DIR")"
-    # Ignore any agent forwarded by push-deploy.sh's `ssh -A`: GitHub
-    # would accept its key first and then refuse the data repo, which
-    # only the server's github-data deploy key may read.
-    SSH_AUTH_SOCK= git -C "$DATA_DIR" pull || echo "Warning: data repo pull failed" >&2
+    data_pull_keeping_edits "$DATA_DIR" "$SCRIPT_DIR/data-commit.sh" || true
     data_preserve_restore "$DATA_DIR" "$DATA_BAK"
   fi
   echo ""
@@ -78,7 +83,6 @@ fi
 # src/ or website/.  -E -s -B: no environment, user site-packages or .pyc
 # writes for root's Python.
 
-PYTHON=/home/maint/music/bin/python2.7
 if [ "$TEST_MODE" = true ]; then
   "$PYTHON" -E -s -B "$SCRIPT_DIR/website/fixperms.py" --test
 else

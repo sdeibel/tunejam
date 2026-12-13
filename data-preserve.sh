@@ -2,7 +2,8 @@
 #
 # Backup/restore ignored runtime files in the sibling data/ repo.
 # Sourced by deploy.sh and data-pull.sh so a data pull that drops these
-# from the git tree does not wipe stamp files and logs on disk.
+# from the git tree does not wipe stamp files and logs on disk.  Also
+# data_pull_keeping_edits, deploy.sh's server-side data pull.
 #
 # Keep this list aligned with the runtime and secret entries in
 # data/.gitignore.  config/email.conf and ai_config.json are tracked in
@@ -66,4 +67,48 @@ data_preserve_restore() {
     done
     rm -rf "$bak"
   fi
+}
+
+# Pull DATA_DIR's repo on the server without losing data edits made there.
+# Users change data all the time, and git pull rebases (pull.rebase=true),
+# which refuses to start over uncommitted changes.  So commit them first
+# with COMMIT_SCRIPT (data-commit.sh, as the hourly cron does; its push may
+# fail when the remote is ahead), pull with rebase, then push the local
+# commits the rebase replayed.  If the rebase stops on a conflict, abort it:
+# the edits stay committed locally and the working tree is as it was.
+# Returns non-zero when the pull didn't happen.
+data_pull_keeping_edits() {
+  local data_dir="$1"
+  local commit_script="$2"
+
+  # Ignore any agent forwarded by push-deploy.sh's `ssh -A`: GitHub would
+  # accept its key first and then refuse the data repo, which only the
+  # server's github-data deploy key may read.
+  SSH_AUTH_SOCK= "$commit_script" \
+    || echo "Note: the data commit's push failed; pushing again after the pull" >&2
+  if [ -n "$(git -C "$data_dir" status --porcelain)" ]; then
+    echo "Warning: data repo has changes data-commit.sh could not commit;" \
+         "not pulling" >&2
+    git -C "$data_dir" status --short >&2
+    return 1
+  fi
+
+  if ! SSH_AUTH_SOCK= git -C "$data_dir" pull --rebase; then
+    if [ -d "$data_dir/.git/rebase-merge" ] \
+       || [ -d "$data_dir/.git/rebase-apply" ]; then
+      git -C "$data_dir" rebase --abort
+    fi
+    echo "Warning: data repo pull failed; local data edits are kept," \
+         "committed but not merged.  On a conflict, merge by hand:" \
+         "git -C $data_dir pull --rebase, fix the files, git add," \
+         "git rebase --continue, git push" >&2
+    return 1
+  fi
+
+  if [ -n "$(git -C "$data_dir" rev-list '@{u}..HEAD' 2>/dev/null)" ]; then
+    SSH_AUTH_SOCK= git -C "$data_dir" push \
+      || echo "Warning: data repo push failed; the commits stay local" \
+              "until data-commit.sh next pushes" >&2
+  fi
+  return 0
 }
