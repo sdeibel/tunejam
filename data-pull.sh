@@ -41,9 +41,26 @@ if [ ! -d "$DATA_DIR/.git" ]; then
 fi
 
 echo "Fetching $DATA_DIR ..."
-DATA_BAK="$(data_preserve_backup "$DATA_DIR")"
 cd "$DATA_DIR"
 git fetch origin
+
+# The reset below throws away local edits to tracked files and local
+# commits not on origin.  Refuse instead, unless --force is given, so an
+# edit made through the dev site is never lost without warning.
+if [ "${1:-}" != "--force" ]; then
+  dirty="$(git status --porcelain --untracked-files=no)"
+  unpushed="$(git rev-list --count origin/master..HEAD)"
+  if [ -n "$dirty" ] || [ "$unpushed" != "0" ]; then
+    echo "data-pull: refusing to reset $DATA_DIR, which would discard:" >&2
+    [ -n "$dirty" ] && echo "$dirty" >&2
+    [ "$unpushed" != "0" ] && echo "  $unpushed local commit(s) not on origin/master" >&2
+    echo "Commit and push them (./data-push.sh), or stash them, or run" >&2
+    echo "'./data-pull.sh --force' to discard them." >&2
+    exit 1
+  fi
+fi
+
+DATA_BAK="$(data_preserve_backup "$DATA_DIR")"
 
 echo "Resetting to origin/master..."
 git reset --hard origin/master
