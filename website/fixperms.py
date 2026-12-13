@@ -49,6 +49,13 @@ DATA_DATA_DIRS = [
   'ai_cache',
 ]
 
+# Secret files in the directories above: kept at group apache, mode 640
+# rather than 664.  website/tunejam.py creates secret_key (the session
+# signing key) on first use.
+PRIVATE_FILES = [
+  os.path.join(DATA_DIR, 'config', 'secret_key'),
+]
+
 def fix(log=True, dry_run=False):
   """Fix group ownership and permissions on all data directories and files."""
   if sys.platform == 'darwin':
@@ -77,9 +84,16 @@ def fix(log=True, dry_run=False):
   if log and not dry_run:
     print("Fixing file permissions...")
   for d in dirs:
-    run('find %s -maxdepth 1 -type f '
+    exclude = ''.join(' ! -name %s' % os.path.basename(p)
+                      for p in PRIVATE_FILES if os.path.dirname(p) == d)
+    run('find %s -maxdepth 1 -type f%s '
         '\\( ! -group apache -o ! -perm -g+rw \\) -print0 2>/dev/null | '
-        'xargs -0 -r %ssh -c \'chgrp apache "$@" && chmod 664 "$@"\' _' % (d, sudo))
+        'xargs -0 -r %ssh -c \'chgrp apache "$@" && chmod 664 "$@"\' _' % (d, exclude, sudo))
+
+  # Secrets: readable by apache's group, not group-writable, not world-readable
+  for p in PRIVATE_FILES:
+    if os.path.exists(p):
+      run('%schgrp apache %s && %schmod 640 %s' % (sudo, p, sudo, p))
 
   if log and not dry_run:
     print("Permissions fixed.")

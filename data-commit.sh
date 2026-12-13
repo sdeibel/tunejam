@@ -16,6 +16,20 @@ fi
 
 cd "$DATA_DIR"
 
+# Never commit secrets, even before the data repo's .gitignore (which
+# lists them too) has been pulled: add them to the repo-local exclude
+# file, which git honours like .gitignore but which is never committed.
+for secret in config/secret_key; do
+  if ! git check-ignore -q "$secret"; then
+    mkdir -p .git/info
+    echo "$secret" >> .git/info/exclude
+  fi
+  if git ls-files --error-unmatch "$secret" >/dev/null 2>&1; then
+    echo "data-commit: $secret is tracked; refusing to commit or push" >&2
+    exit 1
+  fi
+done
+
 # Check for any changes (staged, unstaged, or untracked)
 if git diff --quiet HEAD 2>/dev/null && [ -z "$(git ls-files --others --exclude-standard)" ]; then
   exit 0

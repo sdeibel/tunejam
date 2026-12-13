@@ -310,15 +310,18 @@ class CTune:
                 continue  # Skip fields not in original file that have no value
             if value is None:
                 value = ''
+            what = 'tune %s' % {'klass': 'type', 'ref': 'reference',
+                                'unit': 'note length'}.get(attr, attr)
             if key in kMultiLineFields:
-                for sub_line in value.split('\n'):
+                for sub_line in NormalizeNewlines(value).split('\n'):
+                    CheckSingleLine(sub_line, what)
                     if sub_line.strip():
                         lines.append('%s:%s\n' % (key, sub_line if key == 'H' else sub_line.strip()))
                     elif key in self._field_order:
                         # Preserve empty lines for fields present in original file
                         lines.append('%s:\n' % key)
             else:
-                lines.append('%s:%s\n' % (key, value))
+                lines.append('%s:%s\n' % (key, CheckSingleLine(value, what)))
 
         # Notes section
         lines.append('--\n')
@@ -1818,26 +1821,31 @@ class CEvent:
         
     def WriteEvent(self):
         fn = os.path.join(kEventsLoc, self.name+'.evt')
+        # Every value below is one line of the file: refuse line breaks
+        # (CheckSingleLine) before opening it, so a bad value can neither
+        # forge an owner:/coowner: line nor leave a half-written file.
         lines = [
-            self.title,
-            self.current_set,
+            CheckSingleLine(self.title, 'event title'),
+            CheckSingleLine(self.current_set, 'current set'),
             str(self.on_air),
         ]
         if self.owner:
-            lines.append('owner:%s' % self.owner)
+            lines.append('owner:%s' % CheckSingleLine(self.owner, 'event owner'))
         if self.private:
             lines.append('private:%d' % self.private)
         if self.approved:
             lines.append('approved:%d' % self.approved)
         if self.share_id:
-            lines.append('share:%s' % self.share_id)
+            lines.append('share:%s' % CheckSingleLine(self.share_id, 'share id'))
         for coowner in self.coowners:
-            lines.append('coowner:%s' % coowner)
+            lines.append('coowner:%s' % CheckSingleLine(coowner, 'co-owner email'))
         if self.description:
-            lines.append('description:%s' % self.description.replace('\n', '\\n'))
+            description = NormalizeNewlines(self.description).replace('\n', '\\n')
+            lines.append('description:%s' % CheckSingleLine(description, 'event description'))
         if self.last_active:
             lines.append('last_active:%s' % self.last_active)
         for sid in self.sets:
+            CheckSingleLine(sid, 'set')
             lines.append(sid)
             for ptime in self.stats[sid]:
                 lines.append('  ' + str(ptime))
@@ -2269,6 +2277,55 @@ class CDataError(RuntimeError):
 # What error() raises: SystemExit from the command line or dev server,
 # CDataError under CGI (production).  Web code catches this tuple.
 kDataErrors = (SystemExit, CDataError)
+
+# Characters that start a new line in one of our line-based data files
+# (.spec, .evt, .profile, .token, email.conf, request files) or that some
+# reader of them (str/unicode.splitlines, a text editor) treats as a line
+# break.  A value holding one could forge extra lines: an owner: or W:
+# field, a token's permission level, an admin_emails= entry.
+kLineBreakChars = (u'\r', u'\n', u'\x0b', u'\x0c', u'\x1c', u'\x1d',
+                   u'\x1e', u'\x85', unichr(0x2028), unichr(0x2029))
+
+
+class CLineBreakError(ValueError):
+    """Raised when a value written to one line of a data file holds a line
+    break.  The web app turns it into a 400 response."""
+    def __init__(self, what):
+        ValueError.__init__(self, 'Line breaks are not allowed in the %s' % what)
+        self.what = what
+
+def HasLineBreak(value):
+    """True if value (str or unicode; None counts as empty) holds any
+    character in kLineBreakChars."""
+    if not value or not isinstance(value, basestring):
+        return False
+    if isinstance(value, str):
+        # \x85 is a valid byte inside UTF-8 sequences, so only check the
+        # ASCII break characters on byte strings, and the rest after
+        # decoding when the bytes are UTF-8.
+        if any(c in value for c in '\r\n\x0b\x0c\x1c\x1d\x1e'):
+            return True
+        try:
+            value = value.decode('utf-8')
+        except UnicodeDecodeError:
+            return False
+    return any(c in value for c in kLineBreakChars)
+
+def CheckSingleLine(value, what='value'):
+    """The shared sanitizer for line-based data files: return value
+    unchanged if it holds no line break, else raise CLineBreakError naming
+    what (e.g. 'event title').  Call it on every value written as (part of)
+    one line, as close to the write as possible."""
+    if HasLineBreak(value):
+        raise CLineBreakError(what)
+    return value
+
+def NormalizeNewlines(value):
+    """Return value with \\r\\n and lone \\r turned into \\n, for multi-line
+    values (history, description) that are re-split on \\n when written."""
+    if not value:
+        return value
+    return value.replace('\r\n', '\n').replace('\r', '\n')
 
 def error(txt):
     if kCGI:

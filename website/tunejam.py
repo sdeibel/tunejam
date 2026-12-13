@@ -30,7 +30,46 @@ import utils
 from datetime import timedelta
 from flask import Flask, Response, request, send_file, make_response, redirect, session, jsonify, abort, g
 app = Flask(__name__)
-app.secret_key = 'TunejamIsAtHubbardHallEachTuesday'
+
+# The session cookie signing key.  It lives only on disk, in data/config,
+# never in the source: anyone holding it can forge an admin session.  It is
+# made once, by the first process to import this module, mode 640 (group
+# apache from the setgid config dir; website/fixperms.py keeps it at 640
+# group apache), and data/.gitignore plus data-commit.sh keep it out of the
+# hourly data push.  Deleting the file makes a new key, logging everyone out.
+kSecretKeyFile = os.path.join(utils.kDataDir, 'config', 'secret_key')
+kSecretKeyMinLength = 32
+
+def _LoadOrCreateSecretKey(path=kSecretKeyFile):
+  """Return the secret key stored at path, first creating it with a random
+  value if missing.  Creation is atomic (write a temp file, then link it
+  into place, which fails if another process got there first), so
+  concurrent CGI processes all end up with the same key.  Raises
+  RuntimeError rather than run with a short or empty key."""
+  if not os.path.exists(path):
+    dirname = os.path.dirname(path)
+    if not os.path.isdir(dirname):
+      os.makedirs(dirname)
+    tmp = '%s.%d.%s.tmp' % (path, os.getpid(), os.urandom(4).encode('hex'))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    try:
+      with os.fdopen(fd, 'w') as f:
+        f.write(os.urandom(32).encode('hex') + '\n')
+      try:
+        os.link(tmp, path)
+      except OSError as e:
+        import errno
+        if e.errno != errno.EEXIST:
+          raise
+    finally:
+      os.unlink(tmp)
+  with open(path) as f:
+    key = f.read().strip()
+  if len(key) < kSecretKeyMinLength:
+    raise RuntimeError('Secret key file %s is too short; delete it to make a new key' % path)
+  return key
+
+app.secret_key = _LoadOrCreateSecretKey()
 app.config['SESSION_TYPE'] = 'filesystem'
 app.permanent_session_lifetime = timedelta(days=30)
 
@@ -38,6 +77,14 @@ app.permanent_session_lifetime = timedelta(days=30)
 kMaxRecordingSize = 20 * 1024 * 1024  # 20 MB
 kFfmpegPath = '/usr/bin/ffmpeg' if sys.platform == 'linux2' else '/usr/local/bin/ffmpeg'
 app.config['MAX_CONTENT_LENGTH'] = kMaxRecordingSize
+
+@app.errorhandler(utils.CLineBreakError)
+def line_break_refused(error):
+  """A value bound for one line of a data file held a line break (see
+  utils.CheckSingleLine): refuse the request rather than write it."""
+  if request.path.startswith('/ajax/'):
+    return json.dumps({'ok': False, 'error': str(error)}), 400, {'Content-Type': 'application/json'}
+  return str(error), 400, {'Content-Type': 'text/plain; charset=utf-8'}
 
 @app.errorhandler(413)
 def request_entity_too_large(error):
@@ -9419,32 +9466,161 @@ def _ReconstructChords(form):
 
   return '\n'.join(result_lines)
 
+def _IsPublicIP(addr):
+  """True if addr (an IPv4 or IPv6 address string, as getaddrinfo returns
+  it) is a public unicast address; False for loopback, private, link-local,
+  carrier-grade NAT, multicast, reserved, documentation and unspecified
+  ranges, and for IPv6 forms that embed an IPv4 address."""
+  import socket
+  import struct
+  addr = addr.split('%', 1)[0]  # drop an IPv6 zone id
+  try:
+    packed = socket.inet_pton(socket.AF_INET, addr)
+  except (socket.error, ValueError):
+    packed = None
+  if packed is not None:
+    ip = struct.unpack('!I', packed)[0]
+    for net, bits in kBlockedIPv4Nets:
+      if ip >> (32 - bits) == net >> (32 - bits):
+        return False
+    return True
+  try:
+    packed = socket.inet_pton(socket.AF_INET6, addr)
+  except (socket.error, ValueError):
+    return False
+  hi, lo = struct.unpack('!QQ', packed)
+  ip = (hi << 64) | lo
+  for net, bits in kBlockedIPv6Nets:
+    if ip >> (128 - bits) == net >> (128 - bits):
+      return False
+  return True
+
+def _IPv4Net(cidr):
+  import socket, struct
+  addr, bits = cidr.split('/')
+  return (struct.unpack('!I', socket.inet_pton(socket.AF_INET, addr))[0], int(bits))
+
+def _IPv6Net(cidr):
+  import socket, struct
+  addr, bits = cidr.split('/')
+  hi, lo = struct.unpack('!QQ', socket.inet_pton(socket.AF_INET6, addr))
+  return ((hi << 64) | lo, int(bits))
+
+kBlockedIPv4Nets = [_IPv4Net(c) for c in (
+  '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
+  '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24',
+  '192.88.99.0/24', '192.168.0.0/16', '198.18.0.0/15', '198.51.100.0/24',
+  '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4')]
+kBlockedIPv6Nets = [_IPv6Net(c) for c in (
+  '::/96',            # unspecified, loopback, IPv4-compatible
+  '::ffff:0:0/96',    # IPv4-mapped
+  '64:ff9b::/96', '64:ff9b:1::/48',  # NAT64
+  '100::/64',         # discard
+  '2001::/32',        # Teredo
+  '2001:db8::/32',    # documentation
+  '2002::/16',        # 6to4
+  'fc00::/7',         # unique local
+  'fe80::/10', 'fec0::/10',  # link-local, old site-local
+  'ff00::/8')]        # multicast
+
+kCheckUrlMaxRedirects = 5
+
+class CCheckUrlRefused(Exception):
+  """A /check-url target, or a redirect it leads to, that we won't fetch."""
+
+def _ResolveCheckUrl(url):
+  """Validate a /check-url target and return (url, curl_resolve_arg).
+  Only http and https URLs to hosts whose every address is public are
+  allowed; curl_resolve_arg pins curl to the address checked here, so a
+  second DNS lookup can't swap in a private one.  Raises CCheckUrlRefused."""
+  import socket
+  import urlparse
+  if isinstance(url, unicode):
+    try:
+      url = url.encode('ascii')
+    except UnicodeEncodeError:
+      raise CCheckUrlRefused('Only plain ASCII URLs can be checked')
+  if any(ord(c) <= 32 or ord(c) == 127 for c in url):
+    raise CCheckUrlRefused('URL contains spaces or control characters')
+  parts = urlparse.urlsplit(url)
+  scheme = parts.scheme.lower()
+  if scheme not in ('http', 'https'):
+    raise CCheckUrlRefused('Only http and https URLs can be checked')
+  host = parts.hostname
+  if not host:
+    raise CCheckUrlRefused('URL has no host')
+  try:
+    port = parts.port or (443 if scheme == 'https' else 80)
+  except ValueError:
+    raise CCheckUrlRefused('Invalid port')
+  try:
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+  except (socket.error, UnicodeError) as e:
+    raise CCheckUrlRefused('Could not resolve host')
+  addrs = [info[4][0] for info in infos]
+  if not addrs or not all(_IsPublicIP(a) for a in addrs):
+    raise CCheckUrlRefused('That address is not allowed')
+  if ':' in host:
+    return url, None  # IPv6 literal: nothing for curl to look up
+  # Prefer IPv4: it is what the server's network is sure to route
+  v4 = [a for a in addrs if ':' not in a]
+  pin = v4[0] if v4 else '[%s]' % addrs[0]
+  return url, '%s:%d:%s' % (host, port, pin)
+
+def _CurlCheckUrl(url, resolve):
+  """Fetch url once with curl, not following redirects, pinned by the
+  --resolve value.  Returns (returncode, http_code, redirect_url, stderr).
+  The URL goes after '--' so curl can never read it as an option."""
+  import subprocess
+  args = ['curl', '-sS', '-o', '/dev/null', '-w', '%{http_code} %{redirect_url}',
+          '--proto', '=http,https', '--http1.1', '--max-time', '10',
+          '--max-filesize', '10000000',
+          '-A', 'Mozilla/5.0 (compatible; TuneJam link checker)']
+  if resolve:
+    args += ['--resolve', resolve]
+  proc = subprocess.Popen(args + ['--', url],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+  stdout, stderr = proc.communicate()
+  fields = stdout.strip().split(' ', 1)
+  code_str = fields[0]
+  redirect_url = fields[1].strip() if len(fields) > 1 else ''
+  code = int(code_str) if code_str.isdigit() else 0
+  return proc.returncode, code, redirect_url, stderr.strip()
+
 @app.route('/check-url')
 def check_url():
-  """Check if a URL is accessible. Uses curl to avoid Python 2.7 SSL issues."""
+  """Check if a URL is accessible, for the tune editor's link Test button.
+  Uses curl to avoid Python 2.7 SSL issues.  Logged-in tune editors only;
+  http and https to public addresses only, re-checking each redirect."""
   import json as json_module
-  import subprocess
+  def reply(ok, error=None, status=200):
+    data = {'ok': ok} if ok else {'ok': False, 'error': error}
+    return json_module.dumps(data), status, {'Content-Type': 'application/json'}
+
+  if not HasCapability(kCapEditTunes):
+    return reply(False, 'Log in to check links', 403)
   url = request.args.get('url', '')
   if not url:
-    return json_module.dumps({'ok': False, 'error': 'No URL provided'}), 400, {'Content-Type': 'application/json'}
+    return reply(False, 'No URL provided', 400)
   try:
-    result = subprocess.Popen(
-      ['curl', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '-L',
-       '--http1.1', '--max-time', '10',
-       '-A', 'Mozilla/5.0 (compatible; TuneJam link checker)',
-       url],
-      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    stdout, stderr = result.communicate()
-    code_str = stdout.strip()
-    if result.returncode != 0:
-      error = stderr.strip() if stderr.strip() else 'Connection failed'
-      return json_module.dumps({'ok': False, 'error': error}), 200, {'Content-Type': 'application/json'}
-    code = int(code_str) if code_str.isdigit() else 0
-    if code >= 400:
-      return json_module.dumps({'ok': False, 'error': 'HTTP %d' % code}), 200, {'Content-Type': 'application/json'}
-    return json_module.dumps({'ok': True}), 200, {'Content-Type': 'application/json'}
+    for hop in range(kCheckUrlMaxRedirects + 1):
+      try:
+        url, resolve = _ResolveCheckUrl(url)
+      except CCheckUrlRefused as e:
+        return reply(False, str(e), 400 if hop == 0 else 200)
+      returncode, code, redirect_url, stderr = _CurlCheckUrl(url, resolve)
+      if returncode != 0:
+        return reply(False, stderr or 'Connection failed')
+      if 300 <= code < 400 and redirect_url:
+        url = redirect_url
+        continue
+      if code >= 400 or code == 0:
+        return reply(False, 'HTTP %d' % code)
+      return reply(True)
+    return reply(False, 'Too many redirects')
   except Exception as e:
-    return json_module.dumps({'ok': False, 'error': str(e)}), 200, {'Content-Type': 'application/json'}
+    sys.stderr.write('check-url error: %s\n' % e)
+    return reply(False, str(e))
 
 @app.route('/png/<tune>')
 def png(tune):
@@ -12827,8 +13003,10 @@ def auth_send():
   email = request.form.get('email', '').strip().lower()
   target = request.form.get('target', '/events')
 
-  if not email or '@' not in email:
+  if not email or '@' not in email or utils.HasLineBreak(email):
     return jsonify(ok=False, message='Please enter a valid email address.')
+  if utils.HasLineBreak(target):
+    return jsonify(ok=False, message='Invalid login target.')
 
   # For admin targets, check if email is in admin list before sending
   admin_targets = ('/dev',)
@@ -13183,6 +13361,8 @@ def ajax_profile_display_name():
   display_name = data.get('display_name', '').strip()
   if not display_name:
     return json.dumps({'ok': False, 'error': 'empty name'})
+  if utils.HasLineBreak(display_name):
+    return json.dumps({'ok': False, 'error': 'Line breaks are not allowed in the display name'}), 400
   profile = GetOrCreateProfile(email)
   profile['display_name'] = display_name
   _WriteProfile(profile)
@@ -14737,6 +14917,7 @@ def profile_confirm_email(token):
 
 def _UpdateEmailConfigForChange(old_email, new_email):
   """If old_email is in admin_emails or editor_emails config, replace with new_email."""
+  utils.CheckSingleLine(new_email, 'email address')
   if not os.path.exists(kEmailConf):
     return
   with open(kEmailConf) as f:
@@ -14778,6 +14959,8 @@ def ReadEmailConfig():
 
 def WriteEmailConfig(key, value):
   """Rewrite email.conf, updating a single key's value while preserving all other lines."""
+  utils.CheckSingleLine(key, 'config key')
+  utils.CheckSingleLine(value, 'email list')
   if not os.path.exists(kEmailConf):
     return
   with open(kEmailConf) as f:
@@ -14803,6 +14986,8 @@ if not os.path.exists(kPublishRequestDir):
 
 def CreatePublishRequest(event_sid, requestor_email):
   """Create a publish request file for an event."""
+  utils.CheckSingleLine(event_sid, 'event id')
+  utils.CheckSingleLine(requestor_email, 'email address')
   path = os.path.join(kPublishRequestDir, event_sid + '.req')
   with open(path, 'w') as f:
     f.write('event_sid:%s\n' % event_sid)
@@ -14874,6 +15059,7 @@ def _EditorRequestPath(email):
 
 def CreateEditorRequest(email):
   """Create an editor permission request file."""
+  utils.CheckSingleLine(email, 'email address')
   path = _EditorRequestPath(email)
   with open(path, 'w') as f:
     f.write('email:%s\n' % email.lower())
@@ -15072,11 +15258,19 @@ def GetOrCreateProfile(email):
   return profile
 
 def _WriteProfile(profile):
-  """Write profile dict to file."""
+  """Write profile dict to file.  Raises utils.CLineBreakError, before
+  touching the file, if any key or value holds a line break."""
+  items = sorted(profile.items())
+  for key, val in items:
+    utils.CheckSingleLine(key, 'profile field name')
+    utils.CheckSingleLine(val, 'display name' if key == 'display_name' else 'profile %s' % key)
   path = _ProfilePath(profile['email'])
   with open(path, 'w') as f:
-    for key, val in sorted(profile.items()):
-      f.write('%s=%s\n' % (key, val))
+    for key, val in items:
+      line = '%s=%s\n' % (key, val)
+      if isinstance(line, unicode):
+        line = line.encode('utf-8')  # JSON gives unicode; a non-ASCII name crashed here
+      f.write(line)
 
 def GetDisplayName(email):
   """Return display name for email, or 'Anonymous'."""
@@ -15195,10 +15389,17 @@ def Logout():
   for key in ('email', 'permission_level', 'login_time'):
     session.pop(key, None)
 
+kTokenRe = re.compile(r'^[0-9a-f]{64}$')
+
 def GenerateToken(email, target, login_type):
   """Create a token file, return the token string.
-  login_type is 'admin', 'editor', or 'regular'."""
-  raw = '%s-%s-%s' % (email, time.time(), os.urandom(16).encode('hex'))
+  login_type is 'admin', 'editor', 'regular' or 'email-change' (target is
+  then the old email).  Raises utils.CLineBreakError if any value holds a
+  line break, which could otherwise forge the file's level line."""
+  utils.CheckSingleLine(email, 'email address')
+  utils.CheckSingleLine(target, 'login target')
+  utils.CheckSingleLine(login_type, 'login type')
+  raw ='%s-%s-%s' % (email, time.time(), os.urandom(16).encode('hex'))
   token = hashlib.sha256(raw.encode('utf-8')).hexdigest()
   path = os.path.join(kTokenDir, token + '.token')
   with open(path, 'w') as f:
@@ -15206,16 +15407,28 @@ def GenerateToken(email, target, login_type):
   return token
 
 def ValidateToken(token):
-  """Read and delete token file. Return (email, target, level) or None."""
+  """Read and delete token file. Return (email, target, level) or None.
+  Refuses a malformed token name, and a file that isn't exactly the four
+  lines GenerateToken writes (one written before line breaks were refused
+  could hold forged lines)."""
+  if not kTokenRe.match(token or ''):
+    return None
   path = os.path.join(kTokenDir, token + '.token')
   if not os.path.exists(path):
     return None
   with open(path) as f:
-    lines = f.read().strip().split('\n')
+    content = f.read()
   os.remove(path)
-  if len(lines) < 4:
+  if not content.endswith('\n'):
     return None
-  email, target, created, level = lines[0], lines[1], float(lines[2]), lines[3]
+  lines = content[:-1].split('\n')
+  if len(lines) != 4 or any(utils.HasLineBreak(l) for l in lines):
+    return None
+  email, target, created, level = lines
+  try:
+    created = float(created)
+  except ValueError:
+    return None
   if time.time() - created > kTokenExpirySeconds:
     return None
   return (email, target, level)
