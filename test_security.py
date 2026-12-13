@@ -696,6 +696,87 @@ class CPostOnlyDeleteTests(CWebTestBase):
     body = self.fClient.get(tunejam.kAdminRoute).data
     self.assertIn('href="%s/clear-cache/tune" data-post="1"' % tunejam.kAdminRoute, body)
 
+  def _EventWithSets(self, sets=('a&b', 'c'), on_air=0):
+    for name in 'abcde':
+      self._Tune(name, 'Tune %s' % name.upper())
+    event = self._Event()
+    event.sets = list(sets)
+    event.on_air = on_air
+    event.last_active = __import__('time').time()
+    event.WriteEvent()
+    return event
+
+  def _ReadEvent(self):
+    event = utils.CEvent('evt')
+    event.ReadEvent()
+    return event
+
+  def test_event_actions_refuse_get(self):
+    self._EventWithSets()
+    self._LogIn()
+    for path in ('/event/evt/add/x', '/event/evt/add/x/replace/c',
+                 '/event/evt/delete/c', '/event/evt/current/c',
+                 '/event/evt/status/on-air', '/event/evt/select/random',
+                 '/event/evt/select/oldest'):
+      self.assertEqual(self.fClient.get(path).status_code, 405, path)
+    event = self._ReadEvent()
+    self.assertEqual(event.sets, ['a&b', 'c'])
+    self.assertEqual(event.on_air, 0)
+    self.assertEqual(event.current_set, '')
+
+  def test_event_actions_need_csrf_token(self):
+    self._EventWithSets()
+    self._LogIn()
+    resp = self.fClient.post('/event/evt/delete/c')
+    self.assertEqual(resp.status_code, 400)
+    self.assertEqual(self._ReadEvent().sets, ['a&b', 'c'])
+
+  def test_event_actions_by_post(self):
+    self._EventWithSets()
+    self._LogIn()
+    self.assertEqual(self._Post('/event/evt/add/d').status_code, 303)
+    self.assertEqual(self._ReadEvent().sets, ['a&b', 'c', 'd'])
+    self._Post('/event/evt/add/e/replace/d')
+    self.assertEqual(self._ReadEvent().sets, ['a&b', 'c', 'e'])
+    self._Post('/event/evt/delete/e')
+    self.assertEqual(self._ReadEvent().sets, ['a&b', 'c'])
+    self.assertEqual(self._Post('/event/evt/delete/e').status_code, 303)  # gone: no 500
+    self._Post('/event/evt/status/on-air')
+    self.assertEqual(self._ReadEvent().on_air, 1)
+    self._Post('/event/evt/current/c')
+    self.assertEqual(self._ReadEvent().current_set, 'c')
+    self._Post('/event/evt/current/nope')
+    self.assertEqual(self._ReadEvent().current_set, 'c')
+    for i in range(10):
+      self._Post('/event/evt/select/random')
+      event = self._ReadEvent()
+      self.assertIn(event.current_set, event.sets)
+    self._Post('/event/evt/current/c')
+    self._Post('/event/evt/select/oldest')
+    self.assertEqual(self._ReadEvent().current_set, 'a&b')
+    self._Post('/event/evt/status/off-air')
+    self.assertEqual(self._ReadEvent().on_air, 0)
+
+  def test_event_actions_need_editor(self):
+    self._EventWithSets()
+    self._LogIn('other@example.com')
+    resp = self._Post('/event/evt/delete/c')
+    self.assertEqual(resp.status_code, 303)
+    self._Post('/event/evt/status/on-air')
+    event = self._ReadEvent()
+    self.assertEqual(event.sets, ['a&b', 'c'])
+    self.assertEqual(event.on_air, 0)
+
+  def test_event_page_links_post(self):
+    self._EventWithSets(on_air=1)
+    self._LogIn()
+    body = self.fClient.get('/event/evt').data
+    self.assertIn('href="/event/evt/status/off-air" data-post="1"', body)
+    self.assertIn('href="/event/evt/select/random" data-post="1"', body)
+    self.assertIn('href="/event/evt/select/oldest" data-post="1"', body)
+    self.assertIn('href="/event/evt/delete/c"', body)
+    self.assertIn('sitePost(el.href)})">Delete</a>', body)
+
 
 class CPathTests(CWebTestBase):
 

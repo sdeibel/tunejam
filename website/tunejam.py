@@ -2070,7 +2070,7 @@ def sets(spec=None, sid=None):
           if editor:
             bottom_center.extend([
               CNBSP(3), CText('|'), CNBSP(3),
-              CText("Delete this set", href='/event/%s/delete/%s' % (sid, current_set)),
+              PostLink("Delete this set", '/event/%s/delete/%s' % (sid, current_set)),
             ])
 
           bottom_items = []
@@ -2201,9 +2201,9 @@ function SubmitTunes(sid, old_set) {
   if (sid == "") {
     window.location.href= "/sets/" + tunes;
   } else if (old_set == "") {
-    window.location.href= "/event/" + sid + "/add/" + tunes;
+    sitePost("/event/" + sid + "/add/" + tunes);
   } else {
-    window.location.href= "/event/" + sid + "/add/" + tunes + "/replace/" + old_set;
+    sitePost("/event/" + sid + "/add/" + tunes + "/replace/" + old_set);
   }
 }
 function FilterTunes() {
@@ -12588,14 +12588,19 @@ def events(delete=None, undelete=None):
 
   return PageWrapper(parts, 'event')
 
+# The event page is GET /event/<sid>; creating an event (POST /event) and the
+# actions that change one (add or replace, delete, make current, on/off air,
+# pick a set) are POST only, with the CSRF token: the pages reach them through
+# PostLink/sitePost.  A GET to an action URL is a 405, so a link or image on
+# another site cannot change an event for a logged-in owner.
 @app.route('/event', methods=['POST'])
 @app.route('/event/<sid>')
-@app.route('/event/<sid>/add/<add>')
-@app.route('/event/<sid>/add/<add>/replace/<old>')
-@app.route('/event/<sid>/delete/<delete>')
-@app.route('/event/<sid>/current/<curr>')
-@app.route('/event/<sid>/status/<status>')
-@app.route('/event/<sid>/select/<selector>')
+@app.route('/event/<sid>/add/<add>', methods=['POST'])
+@app.route('/event/<sid>/add/<add>/replace/<old>', methods=['POST'])
+@app.route('/event/<sid>/delete/<delete>', methods=['POST'])
+@app.route('/event/<sid>/current/<curr>', methods=['POST'])
+@app.route('/event/<sid>/status/<status>', methods=['POST'])
+@app.route('/event/<sid>/select/<selector>', methods=['POST'])
 def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, selector=None):
 
   def get_set_title(s):
@@ -12607,7 +12612,7 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
     titles = ' - '.join(titles)
     return titles
 
-  if request.environ['REQUEST_METHOD'] == 'POST':
+  if sid is None:
     if not IsLoggedIn():
       return redirect('/events', code=303)
     title = request.form['title']
@@ -12628,7 +12633,22 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
     event.WriteEvent()
     LogNotification('event', 'Event auto off air (idle 1hr): "%s"' % event.title)
 
+  if not editor and any(x is not None for x in (add, delete, curr, status, selector)):
+    return redirect('/event/%s' % sid, code=303)
+
+  def make_current(s):
+    event.current_set = s
+    if event.on_air:
+      for ptime in event.stats[s][:]:
+        if ptime > time.time() - 60 * 60:
+          event.stats[s].remove(ptime)
+      event.stats[s].append(time.time())
+    event.last_active = time.time()
+    event.WriteEvent()
+
   if add is not None and editor:
+    if old is not None and old not in event.sets:
+      old = None
     session['event_undo_%s' % sid] = {
       'sets': list(event.sets),
       'current_set': event.current_set,
@@ -12653,6 +12673,8 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
     return redirect('/event/%s?_=%d' % (sid, int(time.time())), code=303)
 
   if delete is not None and editor:
+    if delete not in event.sets:
+      return redirect('/event/%s?_=%d' % (sid, int(time.time())), code=303)
     session['event_undo_%s' % sid] = {
       'sets': list(event.sets),
       'current_set': event.current_set,
@@ -12669,14 +12691,8 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
     return redirect('/event/%s?_=%d' % (sid, int(time.time())), code=303)
     
   if curr is not None and editor:
-    event.current_set = curr
-    if event.on_air:
-      for ptime in event.stats[curr][:]:
-        if ptime > time.time() - 60 * 60:
-          event.stats[curr].remove(ptime)
-      event.stats[curr].append(time.time())
-    event.last_active = time.time()
-    event.WriteEvent()
+    if curr in event.sets:
+      make_current(curr)
     return redirect('/event/%s?_=%d' % (sid, int(time.time())), code=303)
 
   if status is not None and editor:
@@ -12691,34 +12707,27 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
     return redirect('/event/%s?_=%d' % (sid, int(time.time())), code=303)
     
   if selector is not None and editor:
+    new_set = None
     if selector == 'random':
-      if len(event.sets) == 0:
-        new_set = None
-      elif len(event.sets) == 1:
+      others = [s for s in event.sets if s != event.current_set]
+      if others:
+        new_set = random.choice(others)
+      elif event.sets:
         new_set = event.sets[0]
-      else:
-        choice = random.randint(0, len(event.sets))
-        while event.sets[choice] == event.current_set:
-          choice = random.randint(0, len(event.sets))
-        new_set = event.sets[choice]
     else:
       times = []
       for s in event.sets:
-        if s in event.stats:
+        if event.stats.get(s):
           ptime = sorted(event.stats[s])[-1]
         else:
           ptime = 0.0
         times.append((ptime, s))
       if times:
         new_set = sorted(times)[0][1]
-      else:
-        new_set = None
-      
     if new_set:
-      return redirect('/event/%s/current/%s' % (sid, new_set), code=303)
-    else:
-      return redirect('/event/%s' % sid, code=303)      
-  
+      make_current(new_set)
+    return redirect('/event/%s?_=%d' % (sid, int(time.time())), code=303)
+
   if event.title:
     title = event.title
   else:
@@ -12899,7 +12908,8 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
       status = "Off The Air"
       status_url = '/event/%s/status/on-air' % sid
 
-    status_img = CImage(src=img, href=status_url, style="vertical-align:text-bottom")
+    status_img = PostLink('<img src="%s" style="vertical-align:text-bottom" border="0">' % img,
+                          status_url, id='status-toggle')
 
     parts.extend(
       [
@@ -12921,9 +12931,9 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
       parts.extend([
         CText("Select Set:"),
         CNBSP(),
-        CText("Random", href='/event/%s/select/random' % sid),
+        PostLink("Random", '/event/%s/select/random' % sid),
         CNBSP(),
-        CText("Least Recent", href='/event/%s/select/oldest' % sid),
+        PostLink("Least Recent", '/event/%s/select/oldest' % sid),
         CBreak(2),
       ])
     else:
@@ -12982,7 +12992,7 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
           '<a href="/sets/sid/%s/edit/%s" style="color:#999;font-style:italic">Edit</a>' % (sid, Esc(s)),
           CText(' - '),
           '<a href="/event/%s/delete/%s" style="color:#999;font-style:italic" '
-          'onclick="event.preventDefault();var el=this;siteConfirm(\'Delete this set from the event?\',function(){window.location=el.href})">Delete</a>' % (sid, Esc(s)),
+          'onclick="event.preventDefault();var el=this;siteConfirm(\'Delete this set from the event?\',function(){sitePost(el.href)})">Delete</a>' % (sid, Esc(s)),
         ])
 
       parts.append('</span>')
