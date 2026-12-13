@@ -558,26 +558,54 @@ M:%(meter)s
         except:
             return None
         
+        if not self._HasMelodyOrReport():
+            return None
         abc = self.MakeNotes()
         target, up_to_date = self._GetCacheFile('notes.svg')
         if not up_to_date:
-            ABCToPostscript(abc, svg=True, target=target)
-        
+            return ABCToPostscript(abc, svg=True, target=target, subject=self._Subject())
+
         return target
-        
+
     def MakeNotesEPSFile(self):
-        
+
         try:
             self.ReadDatabase()
         except:
             return None
-        
+
+        if not self._HasMelodyOrReport():
+            return None
         abc = self.MakeNotes()
         target, up_to_date = self._GetCacheFile('notes.eps')
         if not up_to_date:
-            ABCToPostscript(abc, eps=True, target=target)
-        
+            return ABCToPostscript(abc, eps=True, target=target, subject=self._Subject())
+
         return target
+
+    def _Subject(self):
+        """How tool failures name this tune on stderr"""
+        return 'tune %s' % self.name
+
+    def HasMelody(self):
+        """Whether the melody reminder (the notes section of the .spec)
+        has any notes, not only bar lines, chords or comments.  One with
+        none (tully_crine's is just "|") makes an EPS gs can't render."""
+        import re
+        notes = self.raw_notes or ''
+        notes = re.sub(r'"[^"]*"', '', notes)    # chord and part names
+        notes = re.sub(r'(?m)%.*$', '', notes)    # comments
+        notes = re.sub(r'(?m)^[A-Za-z]:.*$', '', notes)    # K:, M:, ... fields
+        notes = re.sub(r'!\S*?!|\+\S*?\+', '', notes)    # decorations
+        return re.search(r'[A-Ga-g]', notes) is not None
+
+    def _HasMelodyOrReport(self):
+        """HasMelody, saying once on stderr that the reminder is left out"""
+        if self.HasMelody():
+            return True
+        ReportOnce(self._Subject(), '%s: no melody in its .spec, so no melody reminder'
+                   % self._Subject())
+        return False
         
     def MakeSheetMusicEPSFile(self):
         
@@ -592,10 +620,11 @@ M:%(meter)s
             return None
         target, up_to_date = self._GetCacheFile('sheet.eps')
         if not up_to_date:
-            ABCToPostscript(abc, eps=True, target=target, width='7in')
-        
+            return ABCToPostscript(abc, eps=True, target=target, width='7in',
+                                   subject=self._Subject())
+
         return target
-        
+
     def MakeNotesPNGFile(self, density=600):
 
         eps_file = self.MakeNotesEPSFile()
@@ -604,14 +633,7 @@ M:%(meter)s
         png_file, up_to_date = self._GetCacheFile('notes.png')
         if up_to_date:
             return png_file
-
-        bindir = '%s/bin' % kBaseDir
-        cmd = 'PATH=$PATH:%s gs -dSAFER -dBATCH -dNOPAUSE -q -sDEVICE=pngmono -r%i -dEPSCrop -sOutputFile=%s %s' % (bindir, density, _ShQuote(png_file), _ShQuote(eps_file))
-        os.system(cmd)
-
-        if not os.path.exists(png_file):
-            return None
-        return png_file
+        return self._EPSToPNG(eps_file, png_file, density)
 
     def MakeSheetMusicPNGFile(self, density=600):
 
@@ -621,12 +643,17 @@ M:%(meter)s
         png_file, up_to_date = self._GetCacheFile('sheet.png')
         if up_to_date:
             return png_file
+        return self._EPSToPNG(eps_file, png_file, density)
 
-        bindir = '%s/bin' % kBaseDir
-        cmd = 'PATH=$PATH:%s gs -dSAFER -dBATCH -dNOPAUSE -q -sDEVICE=pngmono -r%i -dEPSCrop -sOutputFile=%s %s' % (bindir, density, _ShQuote(png_file), _ShQuote(eps_file))
-        os.system(cmd)
-
-        if not os.path.exists(png_file):
+    def _EPSToPNG(self, eps_file, png_file, density):
+        """Render eps_file to png_file with gs; returns png_file, or None
+        (reported on stderr) if gs fails, leaving no partial PNG behind"""
+        status, output = _RunGhostscript(['-sDEVICE=pngmono', '-r%i' % density, '-dEPSCrop',
+                                          '-sOutputFile=' + png_file, eps_file])
+        if status != 0 or not os.path.exists(png_file):
+            ReportToolFailure(self._Subject(), 'gs', output)
+            if os.path.exists(png_file):
+                os.remove(png_file)
             return None
         return png_file
 
@@ -646,18 +673,21 @@ M:%(meter)s
         if up_to_date:
             return pdf_file
 
-        ps_file = ABCToPostscript(abc, width='7in')
-
-        bindir = '%s/bin' % kBaseDir
-        cmd = ("PATH=$PATH:%s gs -dSAFER -dBATCH -dNOPAUSE -q -sDEVICE=pdfwrite "
-               "-sPAPERSIZE=letter -dFIXEDMEDIA -dPDFFitPage "
-               "-sOutputFile=%s %s" % (bindir, _ShQuote(pdf_file), _ShQuote(ps_file)))
-        os.system(cmd)
+        ps_file = ABCToPostscript(abc, width='7in', subject=self._Subject())
+        if ps_file is None:
+            return None
 
         try:
+            status, output = _RunGhostscript(['-sDEVICE=pdfwrite', '-sPAPERSIZE=letter',
+                                              '-dFIXEDMEDIA', '-dPDFFitPage',
+                                              '-sOutputFile=' + pdf_file, ps_file])
+        finally:
             os.remove(ps_file)
-        except:
-            pass
+        if status != 0 or not os.path.exists(pdf_file):
+            ReportToolFailure(self._Subject(), 'gs', output)
+            if os.path.exists(pdf_file):
+                os.remove(pdf_file)
+            return None
 
         return pdf_file
         
@@ -1215,9 +1245,9 @@ class CTuneSet:
             
             reminder_png_file = tune.MakeNotesPNGFile()
             if reminder_png_file is None:
-                # Notes gs can't render (an empty melody, say): print the
-                # page without them, rather than failing the whole book
-                sys.stderr.write("No melody reminder for tune %s\n" % tune.name)
+                # No melody, or notes gs can't render: print the page
+                # without them, rather than failing the whole book.
+                # MakeNotesPNGFile has said why on stderr, once per tune.
                 reminder_image = Spacer(reminder_width, 2.5*inch)
             else:
                 reminder_image = Image(reminder_png_file, reminder_width, 2.5*inch, kind='bound', hAlign='LEFT')
@@ -2210,7 +2240,12 @@ def ParseChords(chords):
         
     return parts
 
-def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None):
+def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None, subject=None):
+    """Run abcm2ps on abc, writing target (or a temporary file), and return
+    its path, or None if abcm2ps made nothing (reported on stderr once per
+    subject, as ReportToolFailure says).  abcm2ps exits 1 for errors it
+    works around, such as a bad character, while still writing its output:
+    those count as success, as they always have."""
 
     f, fn = tempfile.mkstemp(suffix='.abc')
     f = os.fdopen(f, 'w')
@@ -2220,28 +2255,25 @@ def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None):
     if svg:
         if width is None:
             width = '4in'
-        svg_arg = '-X -m 0 -w ' + width
+        mode_args = ['-X', '-m', '0', '-w', width]
         if target is None:
             target = os.path.splitext(fn)[0] + '.svg'
     elif eps:
         if width is None:
             width = '3.75in'
-        svg_arg = '-E -m 0 -w ' + width
+        mode_args = ['-E', '-m', '0', '-w', width]
         if target is None:
             target = os.path.splitext(fn)[0] + '.eps'
     else:
-        svg_arg = ''
+        mode_args = []
         if target is None:
             target = os.path.splitext(fn)[0] + '.ps'
-            
+
     if os.path.exists(target):
         os.unlink(target)
-    
-    cmdline = [kExecutable, _ShQuote(fn), svg_arg, '-O', _ShQuote(target)]
-    cmdline = ' '.join(cmdline)
 
-    os.system(cmdline)
-    
+    status, output = _RunTool([kExecutable, fn] + mode_args + ['-O', target])
+
     if not os.path.exists(target):
         if svg:
             wrote_to = target[:-4] + '001.svg'
@@ -2256,19 +2288,65 @@ def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None):
             except:
                 assert os.path.exists(target)
         
-    if not os.path.exists(target):
-        error("Could not create Postscript file %s" % target)
-
     os.remove(fn)
+    if not os.path.exists(target):
+        ReportToolFailure(subject or target, 'abcm2ps', output)
+        return None
     return target
 
-def _ShQuote(path):
-    """Quote one argument for an os.system() command line.  -dSAFER on
-    every gs call keeps PostScript from reading or writing other files or
-    running commands; quoting keeps a tune or event name in a path from
-    being read by the shell."""
-    import pipes
-    return pipes.quote(path)
+def _RunTool(argv):
+    """Run an external tool (abcm2ps, gs) and return (exit status, its
+    stdout and stderr together).  No shell: each argument, a path with a
+    tune or event name in it included, reaches the tool as is.  The
+    project's bin directory is searched after PATH, as before.  The output
+    is captured, not passed on: under CGI stdout is the response, and from
+    cron every line would be mailed."""
+    import subprocess
+    env = dict(os.environ)
+    env['PATH'] = env.get('PATH', '/usr/bin:/bin') + os.pathsep + os.path.join(kBaseDir, 'bin')
+    try:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                env=env, close_fds=True)
+    except OSError as e:
+        return -1, 'could not run %s: %s' % (argv[0], e)
+    output = proc.communicate()[0]
+    return proc.returncode, output
+
+# Every gs run starts with these: -dSAFER keeps PostScript from reading or
+# writing other files or running commands.  Run gs only through
+# _RunGhostscript.
+kGhostscriptArgs = ['gs', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-q']
+
+def _RunGhostscript(args):
+    """Run gs with kGhostscriptArgs and then args; returns as _RunTool"""
+    return _RunTool(kGhostscriptArgs + list(args))
+
+# Subjects (a tune, a file) already reported on stderr in this process
+_gReportedSubjects = set()
+
+def ReportOnce(subject, message):
+    """Write message to stderr unless something was already reported for
+    subject in this process: a tune is on many book pages, and one
+    crontask run should say once what is wrong with it."""
+    if subject in _gReportedSubjects:
+        return
+    _gReportedSubjects.add(subject)
+    sys.stderr.write(message + '\n')
+
+def _ToolErrorLine(output):
+    """The line of a tool's output that best says what went wrong: its
+    first error line, else its last line"""
+    lines = [l.strip() for l in (output or '').splitlines() if l.strip()]
+    for line in lines:
+        if 'error' in line.lower() and 'unrecoverable error' not in line.lower():
+            return line
+    if lines:
+        return lines[-1]
+    return '(no output)'
+
+def ReportToolFailure(subject, tool, output):
+    """One line on stderr for an external tool that failed for subject"""
+    ReportOnce(subject, '%s: %s failed: %s' % (subject, tool, _ToolErrorLine(output)))
 
 class CBookError(RuntimeError):
     """A PDF book could not be made"""
@@ -2288,12 +2366,10 @@ def ConcatenatePDFFiles(files, target):
     # would keep apache from reading a book cron made)
     tmp = '%s.%d.tmp' % (target, os.getpid())
     try:
-        bindir = '%s/bin' % kBaseDir
-        cmd = "PATH=$PATH:%s gs -dSAFER -dBATCH -dNOPAUSE -q -sDEVICE=pdfwrite -sOutputFile=%s " % (bindir, _ShQuote(tmp))
-        cmd += ' '.join([_ShQuote(f) for f in files])
-        status = os.system(cmd)
+        status, output = _RunGhostscript(['-sDEVICE=pdfwrite', '-sOutputFile=' + tmp] + list(files))
         if status != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
-            raise CBookError("gs failed (status %s) making %s" % (status, target))
+            raise CBookError("gs failed (status %s) making %s: %s"
+                             % (status, target, _ToolErrorLine(output)))
         os.rename(tmp, target)
         tmp = None
     finally:

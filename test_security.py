@@ -1077,11 +1077,113 @@ class CSheetMusicPageTests(CWebTestBase):
     self.assertEqual(resp.status_code, 200)
     self.assertIn('With Sheet Reel', resp.data)
 
+  def test_has_melody(self):
+    for notes, expected in (('|ABcd|\n', True), ('|\n', False), ('', False),
+                            ('"D"| z4 |:\n', False), ('% just a comment\n|\n', False),
+                            ('K:G\n|"G"g2|\n', True), ('!trill!|z|\n', False)):
+      obj = utils.CTune('x')
+      obj.raw_notes = notes
+      self.assertEqual(obj.HasMelody(), expected, repr(notes))
+
   def test_tune_without_sheet_music_makes_no_files(self):
     obj = utils.CTune('nosheet')
     self.assertIsNone(obj.MakeSheetMusicPDFFile())
     self.assertIsNone(obj.MakeSheetMusicEPSFile())
     self.assertIsNone(obj.MakeSheetMusicPNGFile())
+
+
+class CQuietBookRegenerationTests(CWebTestBase):
+  """The hourly cron (crontask.py --quiet) mails whatever it prints, so a
+  book regeneration must print only real problems"""
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    utils._gReportedSubjects.clear()
+    saved_umask = os.umask(0o022)
+    try:
+      import crontask    # sets the process umask on import
+    finally:
+      os.umask(saved_umask)
+    self.fCrontask = crontask
+    self._Tune(name='goodreel', title='Good Reel')
+    self._Tune(name='otherjig', title='Other Jig', klass='jig', meter='6/8',
+               raw_notes='|"D"ABc def|\n')
+    # An empty melody, as data/db/tully_crine.spec has
+    self._Tune(name='nomelody', title='No Melody', raw_notes='|\n')
+    with open(os.path.join(utils.kDatabaseDir, 'testbook.book'), 'w') as f:
+      f.write('Test Book\nTest Sets\n\nhttp://example.com\n--\n'
+              'goodreel nomelody otherjig\n\nnomelody goodreel\n')
+
+  def tearDown(self):
+    utils._gReportedSubjects.clear()
+    CWebTestBase.tearDown(self)
+
+  def _RunCapturingFDs(self, fn):
+    """Run fn with file descriptors 1 and 2 sent to a file, so output from
+    child processes is caught too; returns (stdout, stderr) text"""
+    outs = []
+    saved = []
+    for fd in (1, 2):
+      out = tempfile.TemporaryFile()
+      outs.append(out)
+      saved.append(os.dup(fd))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # The test runner may have replaced sys.stdout and sys.stderr, so
+    # point them at descriptors 1 and 2 too
+    saved_files = sys.stdout, sys.stderr
+    try:
+      os.dup2(outs[0].fileno(), 1)
+      os.dup2(outs[1].fileno(), 2)
+      sys.stdout = os.fdopen(os.dup(1), 'w', 0)
+      sys.stderr = os.fdopen(os.dup(2), 'w', 0)
+      fn()
+    finally:
+      for f in (sys.stdout, sys.stderr):
+        if f not in saved_files:
+          f.close()
+      sys.stdout, sys.stderr = saved_files
+      for fd, old in zip((1, 2), saved):
+        os.dup2(old, fd)
+        os.close(old)
+    texts = []
+    for out in outs:
+      out.seek(0)
+      texts.append(out.read())
+      out.close()
+    return texts
+
+  def test_forced_quiet_regeneration_prints_only_problems(self):
+    stdout, stderr = self._RunCapturingFDs(
+      lambda: self.fCrontask.regenerate_books(force=True, log=False))
+    self.assertEqual(stdout, '')
+    # One line for the tune with no melody, though it is on many pages
+    self.assertEqual(stderr, 'tune nomelody: no melody in its .spec, so no melody reminder\n')
+    book_dir = os.path.join(utils.kCacheLoc, 'book')
+    for name in ('all', 'all-by-section', 'all-by-time', 'flip', 'flip-by-time', 'testbook'):
+      fn = os.path.join(book_dir, name + '.pdf')
+      self.assertTrue(os.path.getsize(fn) > 10000, name)
+    # No partial or temporary files left behind
+    self.assertEqual([fn for fn in os.listdir(book_dir) if fn.endswith('.tmp')], [])
+    self.assertEqual([fn for fn in os.listdir(os.path.join(utils.kCacheLoc, 'tune'))
+                      if fn.startswith('nomelody')], [])
+
+  def test_tool_failure_is_one_line_per_tune(self):
+    # gs fails on every PNG: one line for each tune, not one per page
+    real = utils._RunTool
+    def failing_gs(argv):
+      if argv[0] == 'gs' and '-sDEVICE=pngmono' in argv:
+        return 1, 'GPL Ghostscript\nError: /undefined in y0\nOperand stack:\n   24.0\n'
+      return real(argv)
+    self.fPatch.Set(utils, '_RunTool', failing_gs)
+    stdout, stderr = self._RunCapturingFDs(
+      lambda: self.fCrontask.regenerate_books(force=True, log=False))
+    self.assertEqual(stdout, '')
+    self.assertEqual(sorted(stderr.splitlines()), [
+      'tune goodreel: gs failed: Error: /undefined in y0',
+      'tune nomelody: no melody in its .spec, so no melody reminder',
+      'tune otherjig: gs failed: Error: /undefined in y0',
+    ])
 
 
 class CRedirectTests(CWebTestBase):
@@ -1123,38 +1225,78 @@ class CRedirectTests(CWebTestBase):
 class CGhostscriptTests(unittest.TestCase):
 
   def test_every_gs_call_is_safer(self):
+    # gs runs only through _RunGhostscript, whose arguments start with
+    # -dSAFER, and nothing runs through a shell
     import re
-    with open(utils.__file__.replace('.pyc', '.py')) as f:
-      source = f.read()
-    calls = re.findall(r'gs -[^"\']*', source)
-    self.assertTrue(len(calls) >= 4, calls)
-    for call in calls:
-      self.assertTrue(call.startswith('gs -dSAFER'), call)
+    sources = {}
+    for name in ('utils.py', 'website/tunejam.py', 'website/crontask.py', 'sheetbook.py',
+                 'sessbook.py'):
+      with open(os.path.join(os.path.dirname(os.path.abspath(utils.__file__)), name)) as f:
+        sources[name] = f.read()
+    self.assertEqual(utils.kGhostscriptArgs[:2], ['gs', '-dSAFER'])
+    # (tunejam.py's dev-server startup still uses os.system for ps and kill)
+    self.assertNotIn('os.system(', sources['utils.py'])
+    for name, source in sources.items():
+      self.assertNotIn('shell=True', source, name)
+      # An argument list starting with gs: only kGhostscriptArgs
+      self.assertEqual(len(re.findall(r'\[\s*[\'"]gs[\'"]', source)),
+                       1 if name == 'utils.py' else 0, name)
+      self.assertNotIn('gs -', source, name)
 
   def setUp(self):
     self.fTmp = tempfile.mkdtemp(prefix='tunejam-gs-')
+    utils._gReportedSubjects.clear()
 
   def tearDown(self):
     shutil.rmtree(self.fTmp)
+    utils._gReportedSubjects.clear()
 
   def _Concatenate(self, files, target, status=0):
     """ConcatenatePDFFiles with a stand-in gs that writes its output file
-    (unless status says it failed); returns the commands it ran"""
-    tmp_out = '%s.%d.tmp' % (target, os.getpid())
+    (unless status says it failed); returns the argument lists it ran"""
     seen = []
-    def fake_system(cmd):
-      seen.append(cmd)
+    def fake_run(argv):
+      seen.append(argv)
+      out = [a[len('-sOutputFile='):] for a in argv if a.startswith('-sOutputFile=')][0]
       if status == 0:
-        with open(tmp_out, 'w') as f:
+        with open(out, 'w') as f:
           f.write('%PDF-joined')
-      return status
-    saved = os.system
-    os.system = fake_system
+      return status, 'Error: /ioerror in --showpage--\nGPL Ghostscript: Unrecoverable error\n'
+    saved = utils._RunTool
+    utils._RunTool = fake_run
     try:
       utils.ConcatenatePDFFiles(files, target)
     finally:
-      os.system = saved
+      utils._RunTool = saved
     return seen
+
+  def test_run_tool_captures_output(self):
+    status, output = utils._RunTool(['sh', '-c', 'echo out; echo err >&2; exit 3'])
+    self.assertEqual(status, 3)
+    self.assertEqual(output, 'out\nerr\n')
+    status, output = utils._RunTool([os.path.join(self.fTmp, 'no-such-tool')])
+    self.assertEqual(status, -1)
+    self.assertIn('could not run', output)
+
+  def test_tool_failures_reported_once_per_subject(self):
+    err = self._CaptureStderr(lambda: [
+      utils.ReportToolFailure('tune x', 'gs', 'GPL Ghostscript 9\nError: /undefined in y0\n'
+                              'Operand stack:\nGPL Ghostscript 9.54.0: Unrecoverable error, exit code 1\n'),
+      utils.ReportToolFailure('tune x', 'gs', 'again'),
+      utils.ReportToolFailure('tune y', 'abcm2ps', 'abcm2ps-8.11.0\nFile y.abc\n'),
+    ])
+    self.assertEqual(err, 'tune x: gs failed: Error: /undefined in y0\n'
+                          'tune y: abcm2ps failed: File y.abc\n')
+
+  def _CaptureStderr(self, fn):
+    import StringIO
+    saved = sys.stderr
+    sys.stderr = StringIO.StringIO()
+    try:
+      fn()
+      return sys.stderr.getvalue()
+    finally:
+      sys.stderr = saved
 
   def _Make(self, name, text='%PDF-page'):
     fn = os.path.join(self.fTmp, name)
@@ -1162,16 +1304,19 @@ class CGhostscriptTests(unittest.TestCase):
       f.write(text)
     return fn
 
-  def test_concatenate_quotes_file_names(self):
+  def test_concatenate_passes_file_names_as_is(self):
+    # No shell: each name is one argument, whatever characters it has
     files = [self._Make('a b.pdf'), self._Make("x'; touch y; '.pdf")]
     target = os.path.join(self.fTmp, 'out & z.pdf')
     seen = self._Concatenate(files, target)
     self.assertEqual(len(seen), 1)
-    self.assertIn("'%s'" % files[0], seen[0])
-    self.assertIn('-dSAFER', seen[0])
-    self.assertIn("'%s.%d.tmp'" % (target, os.getpid()), seen[0])
+    argv = seen[0]
+    self.assertEqual(argv[:len(utils.kGhostscriptArgs)], utils.kGhostscriptArgs)
+    self.assertEqual(argv[-2:], files)
+    self.assertIn('-sOutputFile=%s.%d.tmp' % (target, os.getpid()), argv)
     with open(target) as f:
       self.assertEqual(f.read(), '%PDF-joined')
+    self.assertFalse(os.path.exists(os.path.join(self.fTmp, 'y')))
 
   def test_concatenate_refuses_no_files(self):
     # gs with no input makes a blank page, once cached as every book
@@ -1182,7 +1327,7 @@ class CGhostscriptTests(unittest.TestCase):
   def test_concatenate_failure_keeps_old_target(self):
     files = [self._Make('a.pdf')]
     target = self._Make('book.pdf', 'old book')
-    self.assertRaises(utils.CBookError, self._Concatenate, files, target, status=256)
+    self.assertRaises(utils.CBookError, self._Concatenate, files, target, status=1)
     with open(target) as f:
       self.assertEqual(f.read(), 'old book')
     self.assertEqual(os.listdir(self.fTmp).count('book.pdf.%d.tmp' % os.getpid()), 0)
