@@ -15,10 +15,14 @@ import hashlib
 import smtplib
 from email.mime.text import MIMEText
 
-try:
-  import wingdbstub
-except:
-  pass
+# Wing debugging, on the macOS dev machine only.  Never on the server: there
+# the import would run whatever wingdbstub module sits on sys.path, and the
+# debugger it points at, inside the web app.
+if sys.platform == 'darwin':
+  try:
+    import wingdbstub
+  except ImportError:
+    pass
 
 if sys.platform == 'darwin':
   sys.path.append(os.path.dirname(os.path.dirname(__file__)))

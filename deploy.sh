@@ -54,6 +54,25 @@ if [ -d "$DATA_DIR/.git" ]; then
   echo ""
 fi
 
+# ── Remove Wing debug stub leftovers ─────────────────────────
+# A debugger stub on the server would let whoever controls the folder it
+# points at run code in the web app.  tunejam.py imports it on macOS only,
+# but remove any stray copy here too (untracked and ignored, so git won't).
+
+if [ "$(uname)" != "Darwin" ]; then
+  for stub in "$SCRIPT_DIR"/wingdbstub.py "$SCRIPT_DIR"/wingdbstub.pyc \
+              "$SCRIPT_DIR"/website/wingdbstub.py "$SCRIPT_DIR"/website/wingdbstub.pyc; do
+    if [ -e "$stub" ]; then
+      if [ "$TEST_MODE" = true ]; then
+        echo "# Would remove $stub"
+      else
+        echo "Removing $stub"
+        rm -f "$stub"
+      fi
+    fi
+  done
+fi
+
 # ── Fix permissions ───────────────────────────────────────────
 
 if [ "$TEST_MODE" = true ]; then
