@@ -29,20 +29,24 @@ sys.path.append(src_dir)
 import utils
 utils.kCGI = True
 
-# This line enables CGI error reporting
-import cgitb
-cgitb.enable()
-
+# No cgitb: it would show tracebacks, source lines and local values to
+# whoever made the request.  Errors go to stderr, which is the Apache
+# error log, and the client gets a bare 500.
 from wsgiref.handlers import CGIHandler
 import traceback
 
-app = None
+def _Fail(what):
+  sys.stderr.write('tunejam.cgi: %s\n%s\n' % (what, traceback.format_exc()))
+  sys.stdout.write('Status: 500 Internal Server Error\r\n'
+                   'Content-Type: text/plain\r\n\r\n'
+                   'Internal server error\n')
+
 try:
   import tunejam
   app = tunejam.app
-except Exception, e:
-  print traceback.format_exc([10])
-  print 'Problem in cgiappserver-prod with moc import: %s' % e 
+except Exception:
+  _Fail('importing tunejam failed')
+  sys.exit(0)
 
 class ScriptNameStripper(object):
   def __init__(self, app):
@@ -55,6 +59,8 @@ app = ScriptNameStripper(app)
 
 try:
   CGIHandler().run(app)
-except Exception, e:
-  print traceback.format_exc([10]) 
-  print 'Problem in cgiappserver-prod with CGIHandler().run(): %s' % e 
+except Exception:
+  # CGIHandler already answers 500 for errors inside the app; this only
+  # catches the handler failing, when the response may be half written.
+  sys.stderr.write('tunejam.cgi: CGIHandler().run() failed\n%s\n'
+                   % traceback.format_exc()) 

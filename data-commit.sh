@@ -30,6 +30,15 @@ for secret in config/secret_key; do
   fi
 done
 
+# Server runtime state that changes on every use and is of no value in
+# the data repo (website/tunejam.py's CheckActionRate counts)
+for state in config/rate-limits.json config/rate-limits.json.lock 'config/rate-limits.json.*.tmp'; do
+  if ! git check-ignore -q "$state"; then
+    mkdir -p .git/info
+    echo "$state" >> .git/info/exclude
+  fi
+done
+
 # Check for any changes (staged, unstaged, or untracked)
 if git diff --quiet HEAD 2>/dev/null && [ -z "$(git ls-files --others --exclude-standard)" ]; then
   exit 0

@@ -163,6 +163,177 @@ def _check_banned():
   if email and IsBanned(email):
     Logout()
 
+#-----------------------------------------------------------------------
+# Session cookie flags and CSRF protection
+#
+# The session cookie is HttpOnly (Flask's default), SameSite=Lax, and
+# Secure whenever the request came over https (so the plain-http dev
+# server and any http fallback still work).  Flask 0.10 knows nothing of
+# SameSite, so it is appended to the Set-Cookie header here.
+#
+# Every POST must carry the session's CSRF token, as the csrf_token form
+# field or the X-CSRF-Token header.  Pages get it without each form or
+# script having to: _inject_csrf adds a hidden field to every POST form in
+# an HTML response, and a <meta name="csrf-token"> plus a small script at
+# the top of <head> that adds the header to same-origin fetch() and
+# XMLHttpRequest (so jQuery too) calls, adds the field to forms built and
+# submitted from script, and gives sitePost(url), which link-style actions
+# (deletes, cache clearing) use to POST instead of navigating.
+
+from flask.sessions import SecureCookieSessionInterface
+
+class CSessionInterface(SecureCookieSessionInterface):
+
+  def get_cookie_secure(self, app):
+    try:
+      return request.is_secure
+    except RuntimeError:
+      return False
+
+  def save_session(self, app, session, response):
+    SecureCookieSessionInterface.save_session(self, app, session, response)
+    name = app.session_cookie_name + '='
+    cookies = response.headers.getlist('Set-Cookie')
+    if any(c.startswith(name) for c in cookies):
+      fixed = []
+      for c in cookies:
+        if c.startswith(name) and 'samesite=' not in c.lower():
+          c += '; SameSite=Lax'
+        fixed.append(c)
+      del response.headers['Set-Cookie']
+      for c in fixed:
+        response.headers.add('Set-Cookie', c)
+
+app.session_interface = CSessionInterface()
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+
+kCSRFField = 'csrf_token'
+kCSRFHeader = 'X-CSRF-Token'
+kCSRFMethods = ('POST', 'PUT', 'PATCH', 'DELETE')
+
+def PostLink(label, url, **attribs):
+  """A link that POSTs to url (through sitePost, with the CSRF token)
+  instead of navigating: for actions such as deletes, which must not be
+  GET requests.  label is HTML; extra attribs (style, title, hclass)
+  are escaped."""
+  if 'hclass' in attribs:
+    attribs['class'] = attribs.pop('hclass')
+  extra = ''.join(' %s="%s"' % (k, Esc(v)) for k, v in sorted(attribs.items()))
+  return '<a href="%s" data-post="1"%s>%s</a>' % (Esc(url), extra, label)
+
+def _ConfirmPostLink(url, confirm_html, tooltip):
+  """The red x link on a profile page: asks confirm_html (HTML, so any
+  user text in it must already be Esc()'d) in siteConfirm, then POSTs."""
+  onclick = ('event.preventDefault();var el=this;siteConfirm(%s,function(){sitePost(el.href)})'
+             % JSString(confirm_html))
+  return (' <a href="%s" style="color:#c00;text-decoration:none;font-weight:bold;margin-left:6px" '
+          'title="%s" onclick="%s">&times;</a>' % (Esc(url), Esc(tooltip), Esc(onclick)))
+
+def GetCSRFToken():
+  """The session's CSRF token, made on first use."""
+  token = session.get(kCSRFField)
+  if not token:
+    token = os.urandom(24).encode('hex')
+    session[kCSRFField] = token
+  return token
+
+def _TokensEqual(a, b):
+  """Constant-time string comparison."""
+  if not isinstance(a, basestring) or not isinstance(b, basestring) or len(a) != len(b):
+    return False
+  diff = 0
+  for x, y in zip(str(a), str(b)):
+    diff |= ord(x) ^ ord(y)
+  return diff == 0
+
+def _CSRFFailure():
+  msg = 'This page has expired: reload it and try again.'
+  if request.path.startswith('/ajax/') or request.path == '/auth/send' \
+     or request.headers.get(kCSRFHeader) is not None \
+     or request.mimetype == 'application/json':
+    return json.dumps({'ok': False, 'error': msg, 'message': msg}), 400, {'Content-Type': 'application/json'}
+  return msg, 400, {'Content-Type': 'text/plain; charset=utf-8'}
+
+@app.before_request
+def _check_csrf():
+  """Refuse any state-changing request without the session's CSRF token."""
+  if request.method not in kCSRFMethods:
+    return None
+  expected = session.get(kCSRFField)
+  given = request.headers.get(kCSRFHeader) or request.form.get(kCSRFField)
+  if not expected or not _TokensEqual(given, expected):
+    return _CSRFFailure()
+  return None
+
+_kCSRFScript = """<script>(function(){
+var t=%s;
+function same(u){try{var a=document.createElement('a');a.href=u;return a.host===location.host;}catch(e){return false;}}
+function addField(f){if((f.method||'').toLowerCase()!=='post'||!same(f.action||location.href))return;
+var i=f.querySelector('input[name=csrf_token]');if(!i){i=document.createElement('input');i.type='hidden';i.name='csrf_token';f.appendChild(i);}i.value=t;}
+var xo=XMLHttpRequest.prototype.open,xs=XMLHttpRequest.prototype.send;
+XMLHttpRequest.prototype.open=function(m,u){this._csrf=!/^(GET|HEAD|OPTIONS)$/i.test(m)&&same(u);return xo.apply(this,arguments);};
+XMLHttpRequest.prototype.send=function(){if(this._csrf)this.setRequestHeader('X-CSRF-Token',t);return xs.apply(this,arguments);};
+if(window.fetch){var fo=window.fetch;window.fetch=function(u,o){o=o||{};var url=(typeof u==='string')?u:(u&&u.url)||'';var m=o.method||(u&&u.method)||'GET';
+if(!/^(GET|HEAD|OPTIONS)$/i.test(m)&&same(url)){var h=new Headers(o.headers||{});h.set('X-CSRF-Token',t);o=Object.assign({},o,{headers:h});}return fo.call(this,u,o);};}
+var fs=HTMLFormElement.prototype.submit;HTMLFormElement.prototype.submit=function(){addField(this);return fs.apply(this,arguments);};
+document.addEventListener('submit',function(e){addField(e.target);},true);
+window.sitePost=function(url){var f=document.createElement('form');f.method='POST';f.action=url;f.style.display='none';document.body.appendChild(f);f.submit();};
+document.addEventListener('click',function(e){var a=e.target;while(a&&a.nodeName!=='A')a=a.parentNode;
+if(a&&a.hasAttribute&&a.hasAttribute('data-post')&&!e.defaultPrevented){e.preventDefault();window.sitePost(a.href);}});
+})();</script>"""
+
+_kPostFormRe = re.compile(r'(<form\b[^>]*\bmethod\s*=\s*["\']?post\b[^>]*>)', re.IGNORECASE)
+_kHeadRe = re.compile(r'<head\b[^>]*>', re.IGNORECASE)
+
+@app.after_request
+def _inject_csrf(response):
+  """Give every HTML page the CSRF token: see the comment above."""
+  if response.direct_passthrough or response.status_code != 200 \
+     or not (response.mimetype or '').startswith('text/html'):
+    return response
+  body = response.get_data()
+  m = _kHeadRe.search(body)
+  has_form = _kPostFormRe.search(body) is not None
+  if not m and not has_form:
+    return response
+  token = GetCSRFToken()
+  field = '<input type="hidden" name="%s" value="%s">' % (kCSRFField, token)
+  body = _kPostFormRe.sub(lambda fm: fm.group(1) + field, body)
+  m = _kHeadRe.search(body)
+  if m:
+    tags = ('<meta name="csrf-token" content="%s">' % token
+            + _kCSRFScript % JSString(token))
+    body = body[:m.end()] + tags + body[m.end():]
+  response.set_data(body)
+  return response
+
+# URL path parts that name a tune, event, user, set (tune names joined by
+# '&') and so on are written into pages, scripts and file paths, so any
+# request whose path part holds other characters is a 404 before a view
+# sees it.  <spec> (/sets/...) also carries free-text title= and
+# subtitle= values, so its uses escape it instead; <path:...> parts are
+# checked where used (SafeJoin, SafeLocalPath).
+_kNameArgRe = re.compile(r'^[A-Za-z0-9_.-]+$')
+_kSetArgRe = re.compile(r'^[A-Za-z0-9_.&=+-]+$')
+_kNameArgs = ('sid', 'tune', 'tune_name', 'event_name', 'undelete', 'uid',
+              'share_id', 'bookname', 'format', 'media', 'stype', 'type',
+              'status', 'selector', 'cache_type', 'job_id', 'token')
+_kSetArgs = ('add', 'old', 'curr', 'delete', 'tunes')
+
+@app.before_request
+def _check_route_names():
+  args = request.view_args or {}
+  for name, value in args.items():
+    if name in _kNameArgs:
+      ok = bool(_kNameArgRe.match(value))
+    elif name in _kSetArgs:
+      ok = bool(_kSetArgRe.match(value))
+    else:
+      continue
+    if not ok:
+      abort(404)
+  return None
+
 @app.before_request
 def _check_digest():
   """Periodically check if notification digest needs sending.
@@ -410,7 +581,7 @@ def index_meter():
   times = time_sigs.keys()
   times.sort()
   for t in time_sigs:
-    parts.append(CH(t, 2, hclass='index-section'))
+    parts.append(CH(Esc(t), 2, hclass='index-section'))
     group_items = []
     tunes = time_sigs[t]
     for title, title_html in sorted(tunes):
@@ -444,7 +615,7 @@ def index_origin():
       origins[origin].add((title, tuple([str(t) for t in title_html])))
       
   for origin in sorted(origins):
-    parts.append(CH(origin, 2, hclass='index-section'))
+    parts.append(CH(Esc(origin), 2, hclass='index-section'))
     group_items = []
     for title, title_html in sorted(origins[origin]):
       group_items.extend(title_html)
@@ -481,7 +652,7 @@ def index_key():
       return 'zzz'
     return k.replace('Minor', '1').replace('Major', '2').replace('Modal', '3')
   for key in sorted(keys, key=key_sort):
-    parts.append(CH(key, 2, hclass='index-section'))
+    parts.append(CH(Esc(key), 2, hclass='index-section'))
     group_items = []
     for title, title_html in sorted(keys[key]):
       group_items.extend(title_html)
@@ -555,7 +726,7 @@ def index_author():
       authors[author].add((title, tuple([str(t) for t in title_html])))
       
   for author in sorted(authors):
-    parts.append(CH(author, 2, hclass='index-section'))
+    parts.append(CH(Esc(author), 2, hclass='index-section'))
     group_items = []
     for title, title_html in sorted(authors[author]):
       group_items.extend(title_html)
@@ -566,7 +737,7 @@ def index_author():
 
 def _index_title_html(obj, title):
   title_html = []
-  title_html.append(CText(title, href="/tune/%s" % obj.name))
+  title_html.append(CText(Esc(title), href="/tune/%s" % obj.name))
   title_html.extend(obj.GetActionIcons(index=True))
   title_html.append(CBreak())
   return title_html
@@ -606,7 +777,7 @@ def index_sheet(stype='title'):
 
   def _sheet_title_html(obj, title):
     return [
-      CText(title, href="/sheet/view/%s" % obj.name),
+      CText(Esc(title), href="/sheet/view/%s" % obj.name),
     ] + obj.GetActionIcons(index=True) + [
       CBreak(),
     ]
@@ -632,7 +803,7 @@ def index_sheet(stype='title'):
     for i, author in enumerate(sorted(authors)):
       if i > 0:
         parts.append(CBreak())
-      parts.append(CH(author, 3))
+      parts.append(CH(Esc(author), 3))
       parts.append(CBreak())
       for title, title_html in sorted(authors[author]):
         parts.extend(title_html)
@@ -659,7 +830,7 @@ def index_sheet(stype='title'):
     for i, key in enumerate(sorted(keys, key=key_sort)):
       if i > 0:
         parts.append(CBreak())
-      parts.append(CH(key, 3))
+      parts.append(CH(Esc(key), 3))
       parts.append(CBreak())
       for title, title_html in sorted(keys[key]):
         parts.extend(title_html)
@@ -769,7 +940,7 @@ def dev():
       title += ' - ' + obj.GetKeyString()
       recording, mimetype, filename = obj.GetRecording()
       tune_title = []
-      tune_title.append(CText(title, href="/tune/%s" % tune))
+      tune_title.append(CText(Esc(title), href="/tune/%s" % tune))
       tune_title.extend(obj.GetActionIcons(index=True))
       tune_title.append(CBreak())
       titles[obj.name] = (title, tune_title)
@@ -855,11 +1026,11 @@ def dev():
               break
         mod_time = os.path.getmtime(spec_path)
         expires = time.strftime('%x %X', time.localtime(mod_time + utils.kEventExpiration))
-        entry = [CSpan(title)]
+        entry = [CSpan(Esc(title))]
         if owner:
-          entry.append(CSpan(' (%s)' % owner))
+          entry.append(CSpan(' (%s)' % Esc(owner)))
         entry.append(CSpan(' - Expires %s - ' % expires))
-        entry.append(CText("Undelete", href='/dev/undelete-tune/%s' % tune_name))
+        entry.append(PostLink("Undelete", '/dev/undelete-tune/%s' % tune_name))
         entry.append(CBreak())
         parts.extend(entry)
 
@@ -879,7 +1050,7 @@ def dev():
   parts.append(CBreak(2))
   return PageWrapper(parts, 'dev')
 
-@app.route('/dev/undelete-tune/<tune_name>')
+@app.route('/dev/undelete-tune/<tune_name>', methods=['POST'])
 def dev_undelete_tune(tune_name):
   if not HasCapability(kCapManageAnyEvent):
     return redirect('/dev', code=303)
@@ -901,9 +1072,10 @@ def _AdminPublishRequestsHTML(requests):
     event.ReadEvent()
     title = event.title or sid
     name = GetDisplayName(requestor)
-    esc_title = title.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-    esc_name = name.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-    esc_email = requestor.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    esc_title = Esc(title)
+    esc_name = Esc(name)
+    esc_email = Esc(requestor)
+    sid = Esc(sid)
     profile_url = '/profile/' + _ProfileHash(requestor)
     items.append(
       '<div class="pub-req" data-sid="%s" data-email="%s" style="margin:8px 0;padding:8px;border:1px solid #ddd;border-radius:4px">'
@@ -1055,8 +1227,8 @@ def _AdminUsersHTML(admin_emails, admin_names, editor_emails, editor_names):
   for p in all_profiles:
     email = p['email']
     name = p.get('display_name', 'Anonymous')
-    esc_name = name.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-    esc_email = email.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    esc_name = Esc(name)
+    esc_email = Esc(email)
     profile_url = '/profile/' + _ProfileHash(email)
     entry = '<li data-email="%s" style="margin:3px 0">%s (<a href="%s">%s</a>)' % (esc_email, esc_name, profile_url, esc_email)
     role = GetPermissionLevel(email)
@@ -1082,8 +1254,8 @@ def _AdminUsersHTML(admin_emails, admin_names, editor_emails, editor_names):
     items = []
     for e in emails:
       name = names.get(e, 'Anonymous')
-      esc_name = name.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-      esc_email = e.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+      esc_name = Esc(name)
+      esc_email = Esc(e)
       items.append('<li data-email="%s" style="margin:3px 0">%s (%s) '
                    '<button type="button" class="user-remove" style="background:#cc3333;color:white;border:1px solid #993333;border-radius:2px;padding:0px 4px;cursor:pointer;margin-left:4px;font-size:75%%">X</button></li>'
                    % (esc_email, esc_name, esc_email))
@@ -1419,12 +1591,12 @@ def _AdminNotificationsHTML(admin_emails):
   for email in admin_emails:
     enabled = IsNotificationsEnabled(email)
     name = GetDisplayName(email) or email
-    esc_email = email.replace('"', '&quot;')
+    esc_email = Esc(email)
     checked = ' checked' if enabled else ''
     checkboxes.append(
       '<label style="display:block;margin:2px 0">'
       '<input type="checkbox" class="notif-toggle" data-email="%s"%s> %s</label>'
-      % (esc_email, checked, name))
+      % (esc_email, checked, Esc(name)))
 
   admin_route_js = _json.dumps(kAdminRoute)
 
@@ -1514,20 +1686,20 @@ def admin_page():
     parts.append(CH("&#9834; Cache Management", 2))
     parts.append(CParagraph("Clear cached generated files to force regeneration:"))
     parts.append(CList([
-      CItem([CText("Clear Tune Cache", href=kAdminRoute + '/clear-cache/tune'),
+      CItem([PostLink("Clear Tune Cache", kAdminRoute + '/clear-cache/tune'),
              CText(" -- Individual tune artifacts (notes, chords, sheet music images)")]),
-      CItem([CText("Clear Tune Set Cache", href=kAdminRoute + '/clear-cache/tuneset'),
+      CItem([PostLink("Clear Tune Set Cache", kAdminRoute + '/clear-cache/tuneset'),
              CText(" -- Tune set page PDFs")]),
-      CItem([CText("Clear Book Cache", href=kAdminRoute + '/clear-cache/book'),
+      CItem([PostLink("Clear Book Cache", kAdminRoute + '/clear-cache/book'),
              CText(" -- Full book PDFs")]),
-      CItem([CText("Clear AI Cache", href=kAdminRoute + '/clear-cache/ai'),
+      CItem([PostLink("Clear AI Cache", kAdminRoute + '/clear-cache/ai'),
              CText(" -- AI analysis results")]),
-      CItem([CText("Clear All Caches", href=kAdminRoute + '/clear-cache/all'),
+      CItem([PostLink("Clear All Caches", kAdminRoute + '/clear-cache/all'),
              CText(" -- All of the above")]),
     ]))
     parts.append(CBreak())
     parts.append(CList([
-      CItem([CText("Rebuild All Books", href=kAdminRoute + '/rebuild-books'),
+      CItem([PostLink("Rebuild All Books", kAdminRoute + '/rebuild-books'),
              CText(" -- Regenerate all book PDFs (runs in background)")]),
     ]))
   else:
@@ -1537,7 +1709,7 @@ def admin_page():
   parts.append(CBreak(2))
   return PageWrapper(parts, 'admin')
 
-@app.route(kAdminRoute + '/clear-cache/<cache_type>')
+@app.route(kAdminRoute + '/clear-cache/<cache_type>', methods=['POST'])
 def clear_cache(cache_type):
   import shutil
 
@@ -1578,7 +1750,7 @@ def clear_cache(cache_type):
   ]
   return PageWrapper(parts, 'admin')
 
-@app.route(kAdminRoute + '/rebuild-books')
+@app.route(kAdminRoute + '/rebuild-books', methods=['POST'])
 def rebuild_books():
   import threading
   import crontask
@@ -1883,14 +2055,14 @@ def sets(spec=None, sid=None):
             top_nav_items.append(CDiv(next_link, style="float:right"))
           top_nav = CDiv(top_nav_items, style="overflow:auto")
 
-          header = CText("Set from Event: <a href='%s'>%s</a>" % (event_link, s.title), bold=1)
+          header = CText("Set from Event: <a href='%s'>%s</a>" % (Esc(event_link), Esc(s.title)), bold=1)
           parts.insert(0, header)
           parts.insert(1, CBreak(2))
           parts.insert(2, top_nav)
           parts.insert(3, CBreak(2))
 
           # Bottom: prev/next left/right, return and delete centered
-          bottom_center = [CText("Return to event %s" % s.title, href=event_link)]
+          bottom_center = [CText("Return to event %s" % Esc(s.title), href=event_link)]
           if editor:
             bottom_center.extend([
               CNBSP(3), CText('|'), CNBSP(3),
@@ -2282,10 +2454,10 @@ padding-bottom:0.5em;
         continue
       seen_tunes.add(title)
       if visible:
-        all_tunes.append((title, CItem(title, id='tune_%s' % tune.replace('_', '+'),
+        all_tunes.append((title, CItem(Esc(title), id='tune_%s' % tune.replace('_', '+'),
                                        hclass='ui-state-default %s' % section)))
       else:
-        all_tunes.append((title, CItem(title, id='tune_%s' % tune.replace('_', '+'),
+        all_tunes.append((title, CItem(Esc(title), id='tune_%s' % tune.replace('_', '+'),
                                        hclass='ui-state-default %s' % section,
                                        style="display:none")))
   selected_tunes = []
@@ -2293,7 +2465,7 @@ padding-bottom:0.5em;
     obj = utils.CTune(tune)
     obj.ReadDatabase()
     title = '%s - %s - %s' % (obj.title, obj.Type(), obj.GetKeyString())
-    selected_tunes.append(CItem(title, id='tune_%s' % tune.replace('_', '+'),
+    selected_tunes.append(CItem(Esc(title), id='tune_%s' % tune.replace('_', '+'),
                                  hclass='ui-state-default %s' % obj.klass.split(',')[0]))
 
   all_tunes.sort()
@@ -2345,21 +2517,21 @@ padding-bottom:0.5em;
   # Adding a spec to a event
   elif spec is None:
     parts.append(CForm([
-      CInput(type='button', value="Add Set", onclick="SubmitTunes('%s', '');" % sid),
+      CInput(type='button', value="Add Set", onclick="SubmitTunes(%s, '');" % JSString(sid)),
       CInput(type='button', value="Clear Selected", onclick='ClearTunes();'), 
     ], id='eventsetform'))
   
   # Editing a spec in a event
   else:
     parts.append(CForm([
-      CInput(type='button', value="Update Set", onclick="SubmitTunes('%s', '%s');" % (sid, spec)),
+      CInput(type='button', value="Update Set", onclick="SubmitTunes(%s, %s);" % (JSString(sid), JSString(spec))),
       CInput(type='button', value="Clear Selected", onclick='ClearTunes();'), 
     ], id='eventsetform'))
     
   if sid is not None:
     parts.extend([
       CBreak(2),
-      CText("Return to event %s" % s.title, href='/event/%s' % sid), 
+      CText("Return to event %s" % Esc(s.title), href='/event/%s' % sid),
       CBreak(2)
     ])
     section = 'event'
@@ -2523,12 +2695,11 @@ def tune(tune):
 
 def _build_view_playback_js(key, meter, unit, raw_notes, chords_text):
   """Build self-contained playback JavaScript for the tune view page."""
-  import json
-  js_key = json.dumps(key or 'C')
-  js_meter = json.dumps(meter or '4/4')
-  js_unit = json.dumps(unit or '1/8')
-  js_raw_notes = json.dumps(raw_notes.rstrip('\n') if raw_notes else '')
-  js_chords = json.dumps(chords_text.rstrip('\n') if chords_text else '')
+  js_key = JSString(key or 'C')
+  js_meter = JSString(meter or '4/4')
+  js_unit = JSString(unit or '1/8')
+  js_raw_notes = JSString(raw_notes.rstrip('\n') if raw_notes else '')
+  js_chords = JSString(chords_text.rstrip('\n') if chords_text else '')
 
   return '<script>\n' + \
     'var vpKey = ' + js_key + ';\n' + \
@@ -7674,8 +7845,8 @@ def tune_edit(tune):
   if not CanEditTune(obj):
     return redirect('/authorize/tune/%s/edit' % tune, code=303)
 
-  return_url = request.args.get('return')
-  if return_url and return_url.startswith('/'):
+  return_url = SafeLocalPath(request.args.get('return'), None)
+  if return_url:
     import urllib
     save_action = '/tune/%s/save?return=%s' % (tune, urllib.quote(return_url, safe=''))
     cancel_url = return_url
@@ -8781,7 +8952,7 @@ def _build_tune_form(obj, tune, heading, save_action, cancel_url):
                '%s'
                '</div>' % (heading, ai_link, speaker_html))
   parts.append('<script>var recTuneName=%s;var recIsNewTune=%s;var recHasRecording=%s;</script>'
-               % (json.dumps(tune if not is_new_tune else ''),
+               % (JSString(tune if not is_new_tune else ''),
                   'true' if is_new_tune else 'false',
                   'true' if has_recording else 'false'))
 
@@ -8835,13 +9006,13 @@ def _build_tune_form(obj, tune, heading, save_action, cancel_url):
     # History — unwrap for editing; re-wrapped on save if changed
     CDiv('History:', hclass='section-header'),
     CDiv([
-      CTextArea(_unwrap_history(obj.history or ''), name='history', rows=6, cols=80, hclass='description-field'),
+      CTextArea(Esc(_unwrap_history(obj.history or '')), name='history', rows=6, cols=80, hclass='description-field'),
     ], hclass='field-row'),
 
     # Notes (ref field — "Collected from Author", etc.)
     CDiv('Notes:', hclass='section-header'),
     CDiv([
-      CTextArea(obj.ref or '', name='ref', rows=3, cols=80, hclass='description-field'),
+      CTextArea(Esc(obj.ref or ''), name='ref', rows=3, cols=80, hclass='description-field'),
     ], hclass='field-row'),
 
     # References (URLs)
@@ -8885,7 +9056,7 @@ def _build_tune_form(obj, tune, heading, save_action, cancel_url):
     CBreak(2),
     CInput(type='SUBMIT', value='  Save  '),
     CText(' '),
-    CInput(type='button', value='  Cancel  ', onclick="recHandleCancel('%s')" % cancel_url),
+    CInput(type='button', value='  Cancel  ', onclick="recHandleCancel(%s)" % JSString(cancel_url)),
   ])
 
   parts.append(CForm(form_body, action=save_action, method='POST',
@@ -8944,7 +9115,7 @@ def _build_key_selector(key_str):
   return CDiv([
     CInput(type='HIDDEN', name='key', value=key_str, id='field-key'),
     '<button type="button" class="key-display-btn" id="key-display-btn" onclick="toggleKeyEditor()">'
-    '<span id="key-display-label">%s</span> &#9662;</button>' % display,
+    '<span id="key-display-label">%s</span> &#9662;</button>' % Esc(display),
     CDiv([
       CDiv('', id='key-rows-container'),
       CDiv([
@@ -8952,7 +9123,7 @@ def _build_key_selector(key_str):
         'onclick="addKeyPart()">+ Key</button>',
       ], style='margin-top:4px'),
     ], hclass='key-editor-dropdown', id='key-editor-dropdown'),
-    '<script>var initialKeyParts = [%s];</script>' % ','.join(['["%s","%s"]' % (l, m) for l, m in key_parts]),
+    '<script>var initialKeyParts = [%s];</script>' % ','.join(['[%s,%s]' % (JSString(l), JSString(m)) for l, m in key_parts]),
   ], hclass='key-editor-container', id='key-editor-container')
 
 def _key_editor_row_html(idx, letter, mode, letters, modes, show_remove):
@@ -9136,7 +9307,7 @@ def _build_notes_section(obj, tune, meter_options, unit_options):
 
   # ABC textarea (hidden in visual mode, shown in abc mode)
   textarea_pane = CDiv([
-    CTextArea(raw, name='raw_notes', id='raw-notes-textarea', rows=8, cols=40,
+    CTextArea(Esc(raw), name='raw_notes', id='raw-notes-textarea', rows=8, cols=40,
               hclass='notes-textarea', style='font-family:monospace; width:100%'),
   ], id='ve-textarea-pane', style='display:none')
 
@@ -9314,8 +9485,8 @@ def tune_save(tune):
   gTuneCountCache.clear()
   LogNotification('tune', 'Tune edited: "%s" by %s' % (obj.title, GetUserEmail() or 'anonymous'))
 
-  return_url = request.args.get('return')
-  if return_url and return_url.startswith('/'):
+  return_url = SafeLocalPath(request.args.get('return'), None)
+  if return_url:
     return redirect(return_url, code=303)
   return redirect('/tune/%s' % tune, code=303)
 
@@ -9335,11 +9506,11 @@ def tune_delete(tune):
   if not allowed and in_use:
     # Not allowed to delete in-use tune
     parts = [
-      CH("Cannot Delete: %s" % obj.title, 1),
+      CH("Cannot Delete: %s" % Esc(obj.title), 1),
       CParagraph("This tune cannot be deleted because it is in use:"),
     ]
     for use_type, use_name in in_use:
-      parts.extend([CText("- %s: %s" % (use_type, use_name)), CBreak()])
+      parts.extend([CText("- %s: %s" % (Esc(use_type), Esc(use_name))), CBreak()])
     parts.extend([CBreak(), CText("Return to tune", href='/tune/%s' % tune)])
     return PageWrapper(parts, 'index', show_eye_candy=False)
 
@@ -9363,11 +9534,11 @@ def tune_delete(tune):
     return redirect('/index', code=303)
 
   # GET: show confirmation page
-  parts = [CH("Delete Tune: %s" % obj.title, 1)]
+  parts = [CH("Delete Tune: %s" % Esc(obj.title), 1)]
   if in_use and force_warning:
     parts.append(CParagraph(CText("Warning: This tune is currently in use!", bold=1)))
     for use_type, use_name in in_use:
-      parts.extend([CText("- %s: %s" % (use_type, use_name)), CBreak()])
+      parts.extend([CText("- %s: %s" % (Esc(use_type), Esc(use_name))), CBreak()])
     parts.append(CBreak())
   parts.append(CParagraph("Are you sure you want to permanently delete this tune? "
                            "This will remove the .spec file and any associated recording and ABC notation file."))
@@ -9685,7 +9856,7 @@ def _build_sheet_view_playback_js(play_abc_data):
   # Build a JS map of button ID -> full ABC string
   abc_map_js = '{\n'
   for btn_id, full_abc in play_abc_data:
-    abc_map_js += '    %s: %s,\n' % (json.dumps(btn_id), json.dumps(full_abc))
+    abc_map_js += '    %s: %s,\n' % (JSString(btn_id), JSString(full_abc))
   abc_map_js += '  }'
 
   return '<script>\n' + \
@@ -9969,10 +10140,10 @@ def sheet_print(tunes):
 def sheet_abc(tune):
   tune = utils.CTune(tune)
   tune.ReadDatabase()
-  sheet = tune.ReadSheetMusic().replace('<', '&lt;').replace('>', '&gt;')
+  sheet = Esc(tune.ReadSheetMusic())
   
   parts = tune.GetActionIcons(icons=['play']) + [
-    CH(tune.title, 2),
+    CH(Esc(tune.title), 2),
     CParagraph("This is the ABC encoding of this tune.  It can be edited and played as sound with "
                "tools listed at <a href='https://abcnotation.com/software'>https://abcnotation.com/software</a> "
                "(such as <a href='https://sourceforge.net/projects/easyabc/'>EasyABC</a>)."),
@@ -10066,7 +10237,7 @@ def doprint(format=None, bookname=None):
         title = book.subtitle
       parts.extend([
         CText('&#9834; '),
-        CText(title, href=url),
+        CText(Esc(title), href=url),
         img,
         CBreak(),
       ])
@@ -10148,7 +10319,12 @@ def recording(tune):
 
 @app.route('/image/<path:image>')
 def image(image):
-  img_file = os.path.join(utils.kImageDir, image)
+  try:
+    img_file = utils.SafeJoin(utils.kImageDir, image)
+  except utils.CUnsafePathError:
+    abort(404)
+  if not os.path.isfile(img_file):
+    abort(404)
   if image.endswith('.jpeg') or image.endswith('.jpg'):
     mimetype = 'image/jpeg'
   else:
@@ -10159,7 +10335,12 @@ def image(image):
   
 @app.route('/js/<path:filename>')
 def js(filename):
-  js_file = os.path.join(utils.kJSDir, filename)
+  try:
+    js_file = utils.SafeJoin(utils.kJSDir, filename)
+  except utils.CUnsafePathError:
+    abort(404)
+  if not os.path.isfile(js_file):
+    abort(404)
   if filename.endswith('.js'):
     mimetype = 'text/javascript'
   else:
@@ -12257,8 +12438,8 @@ def _AddEventWidget():
   )
 
 @app.route('/events')
-@app.route('/events/delete/<delete>')
-@app.route('/events/undelete/<undelete>')
+@app.route('/events/delete/<delete>', methods=['POST'])
+@app.route('/events/undelete/<undelete>', methods=['POST'])
 def events(delete=None, undelete=None):
 
   if delete:
@@ -12315,10 +12496,10 @@ def events(delete=None, undelete=None):
       evt = events_by_name.get(name)
       if evt is None:
         continue
-      rows.append('<div class="event-list-row" data-event="%s">' % evt.name)
+      rows.append('<div class="event-list-row" data-event="%s">' % Esc(evt.name))
       if is_admin:
         rows.append('<span class="drag-handle">&#x2630;</span>')
-      rows.append('<a href="/event/%s">&#9834; %s</a>' % (evt.name, evt.title))
+      rows.append('<a href="/event/%s">&#9834; %s</a>' % (Esc(evt.name), Esc(evt.title)))
       rows.append('</div>')
     rows.append('</div>')
     return ''.join(rows)
@@ -12355,8 +12536,8 @@ def events(delete=None, undelete=None):
       for event in inactive:
         expires = time.strftime('%x %X', time.localtime(event.GetExpiration()))
         parts.extend([
-          CSpan(event.title+' - Expires '+expires+' - '),
-          CText("Undelete", href='/events/undelete/%s' % event.name),
+          CSpan(Esc(event.title)+' - Expires '+expires+' - '),
+          PostLink("Undelete", '/events/undelete/%s' % event.name),
           CBreak(),
         ])
   else:
@@ -12544,19 +12725,19 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
     parts.append('<div style="display:flex;align-items:baseline;justify-content:space-between">'
                  '<h1 style="margin:0">Event: <span id="event-title" contenteditable="true">%s</span></h1>'
                  '<a id="dup-btn" href="#" style="color:#999;font-style:italic;white-space:nowrap">Duplicate</a>'
-                 '</div>' % event.title)
+                 '</div>' % Esc(event.title))
   elif IsLoggedIn():
     parts.append('<div style="display:flex;align-items:baseline;justify-content:space-between">'
                  '<h1 style="margin:0">Event: %s</h1>'
                  '<a id="dup-btn" href="#" style="color:#999;font-style:italic;white-space:nowrap">Duplicate</a>'
-                 '</div>' % event.title)
+                 '</div>' % Esc(event.title))
   else:
-    parts.append(CH("Event: %s" % event.title, 1))
+    parts.append(CH("Event: %s" % Esc(event.title), 1))
   if event.owner:
     all_owners = [event.owner] + [c for c in event.coowners if c.lower() != event.owner.lower()]
     owner_links = []
     for oe in all_owners:
-      on = GetDisplayName(oe).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+      on = Esc(GetDisplayName(oe))
       owner_links.append('<a href="/profile/%s" style="color:#666">%s</a>' % (_ProfileHash(oe), on))
     label = 'Owners' if len(all_owners) > 1 else 'Owner'
     parts.append('<p style="color:#666;margin:0 0 4px 0">%s: %s</p>' % (label, ', '.join(owner_links)))
@@ -12638,12 +12819,12 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
       parts.extend([
         CNBSP(3),
         CText("Share with: ", bold=1),
-        CText(share_url, href=share_url),
+        CText(Esc(share_url), href=share_url),
         CNBSP(2),
-        '<button onclick="navigator.clipboard.writeText(\'%s\');'
+        '<button onclick="navigator.clipboard.writeText(%s);'
         'this.textContent=\'Copied!\';var btn=this;setTimeout(function(){btn.textContent=\'Copy Link\'},2000);'
         'return false" '
-        'style="font-size:0.85em;vertical-align:middle;cursor:pointer;padding:3px 8px">Copy Link</button>' % share_url,
+        'style="font-size:0.85em;vertical-align:middle;cursor:pointer;padding:3px 8px">Copy Link</button>' % Esc(JSString(share_url)),
       ])
 
   # Description area
@@ -12692,7 +12873,7 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
   if event.on_air:
     parts.extend([
       CText("Now Playing: ", bold=1),
-      CSpan(c),
+      CSpan(Esc(c)),
       CBreak(),
       CText("Follow This Event:", bold=1),
       CNBSP(),
@@ -12749,7 +12930,7 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
       titles = get_set_title(s)
 
       url = '/sets/%s' % s
-      parts.append('<div class="event-set-row" data-set="%s">' % s)
+      parts.append('<div class="event-set-row" data-set="%s">' % Esc(s))
 
       parts.append('<span class="set-controls">')
 
@@ -12757,9 +12938,9 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
         parts.append('<span class="drag-handle">&#x2630;</span>')
 
       if event.on_air and s == event.current_set:
-        parts.append('<img src="/image/check-mark.png" class="current-dot" data-set="%s" style="height:1.0em" border="0">' % s)
+        parts.append('<img src="/image/check-mark.png" class="current-dot" data-set="%s" style="height:1.0em" border="0">' % Esc(s))
       elif event.on_air and editor:
-        parts.append('<img src="/image/red-square.png" class="current-dot" data-set="%s" style="height:1.0em;vertical-align:text-bottom;cursor:pointer" border="0">' % s)
+        parts.append('<img src="/image/red-square.png" class="current-dot" data-set="%s" style="height:1.0em;vertical-align:text-bottom;cursor:pointer" border="0">' % Esc(s))
       elif event.on_air:
         parts.append(CImage(src='/image/red-square.png', style="height:1.0em;vertical-align:text-bottom"))
 
@@ -12774,7 +12955,7 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
         CText("Print", href=url+'&event=%s&print=1' % sid),
         '</span>',
         '<span class="set-info">',
-        CSpan(titles),
+        CSpan(Esc(titles)),
       ])
 
       if event.stats[s]:
@@ -12794,10 +12975,10 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
       if editor:
         parts.extend([
           CText(' - '),
-          '<a href="/sets/sid/%s/edit/%s" style="color:#999;font-style:italic">Edit</a>' % (sid, s),
+          '<a href="/sets/sid/%s/edit/%s" style="color:#999;font-style:italic">Edit</a>' % (sid, Esc(s)),
           CText(' - '),
           '<a href="/event/%s/delete/%s" style="color:#999;font-style:italic" '
-          'onclick="event.preventDefault();var el=this;siteConfirm(\'Delete this set from the event?\',function(){window.location=el.href})">Delete</a>' % (sid, s),
+          'onclick="event.preventDefault();var el=this;siteConfirm(\'Delete this set from the event?\',function(){window.location=el.href})">Delete</a>' % (sid, Esc(s)),
         ])
 
       parts.append('</span>')
@@ -12819,7 +13000,7 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
       for i, coowner in enumerate(event.coowners):
         if i > 0:
           parts.append(CText(', '))
-        parts.append(CText(coowner))
+        parts.append(CText(Esc(coowner)))
         parts.append(
           '<form method="POST" action="%s" style="display:inline">'
           '<input type="hidden" name="action" value="remove_coowner">'
@@ -12827,7 +13008,7 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
           '<a href="#" onclick="this.parentNode.submit();return false" '
           'style="color:red;text-decoration:none;font-weight:bold;margin-left:3px;'
           'font-size:1.2em;position:relative;top:-0.05em">&times;</a>'
-          '</form>' % (settings_url, coowner))
+          '</form>' % (settings_url, Esc(coowner)))
       parts.append(CBreak())
     parts.append(CForm([
       CInput(type="HIDDEN", name="action", value="add_coowner"),
@@ -12856,7 +13037,7 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
     left_items.append('<a href="#" id="add-note-link-trigger" style="color:#999;font-style:italic">Add Note</a>')
   if CanDeleteEvent(event):
     right_items.append(
-      '<a href="/events/delete/%s" class="red-button" onclick="event.preventDefault();var el=this;siteConfirm(\'Are you sure you want to delete this event?\',function(){window.location=el.href})">Delete Event</a>' % event.name
+      '<a href="/events/delete/%s" class="red-button" onclick="event.preventDefault();var el=this;siteConfirm(\'Are you sure you want to delete this event?\',function(){sitePost(el.href)})">Delete Event</a>' % event.name
     )
   if left_items or right_items:
     parts.append(
@@ -12913,12 +13094,16 @@ def event_settings(sid):
       event.WriteEvent()
       DeletePublishRequest(sid)
     elif not wants_private:
-      # Regular user unchecking private: request approval
+      # Regular user unchecking private: request approval.  Mail the
+      # admins only for a new request, and at most kActionRateLimits
+      # allows, so toggling the checkbox can't flood their inboxes.
+      already_pending = HasPendingPublishRequest(sid)
       CreatePublishRequest(sid, GetUserEmail())
-      try:
-        _SendPublishRequestNotification(sid, event.title, GetUserEmail())
-      except:
-        pass
+      if not already_pending and CheckActionRate('publish-request', GetUserEmail()):
+        try:
+          _SendPublishRequestNotification(sid, event.title, GetUserEmail())
+        except Exception as e:
+          sys.stderr.write('Publish request notification failed: %s\n' % e)
       # Event stays private
     else:
       # Regular user checking private back on: set private, cancel request
@@ -12968,7 +13153,7 @@ def watch(sid, type=None):
 
   parts.extend(EventReloader(sid))
   
-  parts.append(CText("Watching Event: %s" % title, bold=1))
+  parts.append(CText("Watching Event: %s" % Esc(title), bold=1))
   parts.append(CBreak(2))
   
   if not event.title:
@@ -13001,7 +13186,7 @@ def watch(sid, type=None):
 def auth_send():
   """AJAX endpoint: validate email, generate token, send magic link."""
   email = request.form.get('email', '').strip().lower()
-  target = request.form.get('target', '/events')
+  target = SafeLocalPath(request.form.get('target'), '/events')
 
   if not email or '@' not in email or utils.HasLineBreak(email):
     return jsonify(ok=False, message='Please enter a valid email address.')
@@ -13080,18 +13265,22 @@ def auth_verify(token):
   if is_new_user:
     LogNotification('user', 'New user login: %s' % email)
 
-  return redirect(target, code=303)
+  # Tokens made before SafeLocalPath was applied at /auth/send may still
+  # hold any target, so check again here
+  return redirect(SafeLocalPath(target, '/events'), code=303)
 
 @app.route('/authorize/<path:target>')
 def authorize(target):
   """Compatibility route: redirect if logged in, otherwise show login popup via JS."""
+  target = SafeLocalPath('/' + target)
   if IsLoggedIn():
-    return redirect('/'+target, code=303)
+    return redirect(target, code=303)
 
   parts = [
     CH("Login Required", 2),
     CParagraph("Please log in to access this page."),
-    '<script>document.addEventListener("DOMContentLoaded",function(){showLoginPopup("/%s");});</script>' % target,
+    '<script>document.addEventListener("DOMContentLoaded",function(){showLoginPopup(%s);});</script>'
+    % JSString(target),
   ]
   return PageWrapper(parts, 'event', show_eye_candy=False)
 
@@ -13107,7 +13296,7 @@ def logout(target=''):
       or target.startswith('dev/clear-cache') \
       or target.startswith('dev/rebuild-books'):
     return redirect('/', code=303)
-  return redirect('/'+target, code=303)
+  return redirect(SafeLocalPath('/' + target), code=303)
 
 @app.route('/ajax/event/<sid>/description', methods=['POST'])
 def ajax_event_description(sid):
@@ -13396,6 +13585,38 @@ def ajax_notes_edit():
       return json.dumps({'ok': True})
   return json.dumps({'ok': False, 'error': 'note not found'})
 
+kRecordingUploadExts = ('.webm', '.ogg', '.oga', '.opus', '.mp3', '.m4a',
+                        '.mp4', '.aac', '.wav', '.flac', '.aif', '.aiff',
+                        '.caf', '.3gp', '.amr', '.wma')
+kFfmpegAudioDemuxers = 'matroska,webm,ogg,mp3,mov,mp4,m4a,aac,wav,flac,aiff,caf,3gp,amr,asf,w64'
+
+def _CheckRecordingAccess(tune_name, is_new):
+  """Return an error response unless the user may upload (or undo) a
+  recording for tune_name, else None.  An is_new upload is for a tune not
+  yet saved: allowed only while no tune of that name exists, so it can't
+  be used to replace another user's recording."""
+  def err(msg, code):
+    return json.dumps({'ok': False, 'error': msg}), code, {'Content-Type': 'application/json'}
+  if not tune_name:
+    return err('No tune name', 400)
+  if not utils.IsSafeName(tune_name):
+    return err('Bad tune name', 400)
+  obj = utils.CTune(tune_name)
+  exists = obj._GetSpecFile() is not None
+  if is_new and not exists:
+    if not HasCapability(kCapEditTunes):
+      return err('Permission denied', 403)
+    return None
+  if not exists:
+    return err('Tune not found', 404)
+  try:
+    obj.ReadDatabase()
+  except utils.kDataErrors:
+    return err('Tune not found', 404)
+  if not CanEditTune(obj):
+    return err('Permission denied', 403)
+  return None
+
 @app.route('/ajax/recording/upload', methods=['POST'])
 def ajax_recording_upload():
   """Handle recording file upload with ffmpeg conversion to mp3."""
@@ -13408,28 +13629,18 @@ def ajax_recording_upload():
 
   tune_name = request.form.get('tune', '').strip()
   is_new = request.form.get('is_new', '0') == '1'
-  if not tune_name:
-    return json.dumps({'ok': False, 'error': 'No tune name'}), 400, {'Content-Type': 'application/json'}
-
-  # Auth check
-  if is_new:
-    if not HasCapability(kCapEditTunes):
-      return json.dumps({'ok': False, 'error': 'Permission denied'}), 403, {'Content-Type': 'application/json'}
-  else:
-    obj = utils.CTune(tune_name)
-    try:
-      obj.ReadDatabase()
-    except utils.kDataErrors:
-      return json.dumps({'ok': False, 'error': 'Tune not found'}), 404, {'Content-Type': 'application/json'}
-    if not CanEditTune(obj):
-      return json.dumps({'ok': False, 'error': 'Permission denied'}), 403, {'Content-Type': 'application/json'}
+  error = _CheckRecordingAccess(tune_name, is_new)
+  if error:
+    return error
 
   uploaded = request.files.get('file')
   if not uploaded or not uploaded.filename:
     return json.dumps({'ok': False, 'error': 'No file uploaded'}), 400, {'Content-Type': 'application/json'}
 
   # Save to temp file preserving extension for ffmpeg format detection
-  ext = os.path.splitext(uploaded.filename)[1] or '.webm'
+  ext = os.path.splitext(uploaded.filename)[1].lower() or '.webm'
+  if ext not in kRecordingUploadExts:
+    return json.dumps({'ok': False, 'error': 'Unsupported file type: please upload an audio file (mp3, m4a, wav, ogg, webm, flac...)'}), 400, {'Content-Type': 'application/json'}
   tmp_input = tempfile.NamedTemporaryFile(suffix=ext, delete=False)
   tmp_output = tempfile.NamedTemporaryFile(suffix='.mp3', delete=False)
   tmp_input_path = tmp_input.name
@@ -13441,8 +13652,13 @@ def ajax_recording_upload():
     uploaded.save(tmp_input_path)
 
     # Convert to mp3 via ffmpeg
+    # Read only local audio container formats: no playlists (hls, concat)
+    # or other demuxers that would fetch URLs or read other files
     proc = subprocess.Popen(
-      [kFfmpegPath, '-i', tmp_input_path, '-y', '-q:a', '2', '-map', 'a', tmp_output_path],
+      [kFfmpegPath, '-nostdin',
+       '-protocol_whitelist', 'file',
+       '-format_whitelist', kFfmpegAudioDemuxers,
+       '-i', tmp_input_path, '-y', '-vn', '-q:a', '2', '-map', 'a', tmp_output_path],
       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     stdout, stderr = proc.communicate()
     if proc.returncode != 0:
@@ -13489,21 +13705,9 @@ def ajax_recording_undo():
 
   tune_name = request.form.get('tune', '').strip()
   is_new = request.form.get('is_new', '0') == '1'
-  if not tune_name:
-    return json.dumps({'ok': False, 'error': 'No tune name'}), 400, {'Content-Type': 'application/json'}
-
-  # Auth check
-  if is_new:
-    if not HasCapability(kCapEditTunes):
-      return json.dumps({'ok': False, 'error': 'Permission denied'}), 403, {'Content-Type': 'application/json'}
-  else:
-    obj = utils.CTune(tune_name)
-    try:
-      obj.ReadDatabase()
-    except utils.kDataErrors:
-      return json.dumps({'ok': False, 'error': 'Tune not found'}), 404, {'Content-Type': 'application/json'}
-    if not CanEditTune(obj):
-      return json.dumps({'ok': False, 'error': 'Permission denied'}), 403, {'Content-Type': 'application/json'}
+  error = _CheckRecordingAccess(tune_name, is_new)
+  if error:
+    return error
 
   # Remove the uploaded recording
   for enc in ['.mp3', '.m4a']:
@@ -13615,6 +13819,8 @@ def ajax_analyze():
   tune_name = request.form.get('tune', '').strip()
   if not tune_name:
     return json.dumps({'ok': False, 'error': 'No tune name'}), 400, {'Content-Type': 'application/json'}
+  if not utils.IsSafeName(tune_name):
+    return json.dumps({'ok': False, 'error': 'Bad tune name'}), 400, {'Content-Type': 'application/json'}
 
   # Auth check
   if not HasCapability(kCapEditTunes):
@@ -13634,6 +13840,9 @@ def ajax_analyze():
   ai_venv_python = os.path.join(utils.kBaseDir, 'ai_venv', 'bin', 'python3')
   if not os.path.isfile(ai_venv_python):
     return json.dumps({'ok': False, 'error': 'AI environment not installed'}), 500, {'Content-Type': 'application/json'}
+
+  if not CheckActionRate('ai-analyze', email):
+    return json.dumps({'ok': False, 'error': 'Too many analyses: please try again in an hour.'}), 429, {'Content-Type': 'application/json'}
 
   # Run ai_runner.py as subprocess under ai_venv Python 3.
   # On macOS, Flask runs under x86_64 Python 2.7 and child processes inherit
@@ -13698,23 +13907,23 @@ def profile_page(uid):
     parts.append('<div style="background:#fee;border:1px solid #c00;padding:8px 12px;margin-bottom:12px;'
                  'border-radius:4px;color:#c00"><b>Cannot delete tune "%s"</b> &mdash; '
                  'it is currently in use by a book or event.</div>' % (
-                   error_tune.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;'),))
+                   Esc(error_tune),))
 
   # Heading with display name
-  esc_display = display_name.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+  esc_display = Esc(display_name)
   if is_own:
     parts.append('<h1 id="profile-name" contenteditable="true" '
                  'style="outline:none;border-bottom:1px dashed transparent;cursor:text" '
                  'title="Click to edit your display name">%s</h1>' % esc_display)
   else:
-    parts.append(CH(display_name, 1))
+    parts.append(CH(esc_display, 1))
 
   # Email and Group info
   role = GetPermissionLevel(profile_email)
   role_label = {'admin': 'Admin', 'editor': 'Editor', 'regular': 'User'}.get(role, 'User')
   kInfoLabelWidth = '120px'
   if is_own:
-    esc_email = profile_email.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    esc_email = Esc(profile_email)
     parts.append('<div style="color:#666;margin:0">'
                  '<span style="display:inline-block;width:%s">Email:</span> <b>%s</b> '
                  '<a href="#" id="change-email-btn" '
@@ -13821,14 +14030,11 @@ def profile_page(uid):
     if is_own:
       parts.append('<div style="margin:2px 0"><a href="/tune/new" style="%s">Add a Tune</a></div>' % kAddLinkStyle)
     for title, tune_name in user_tunes:
-      esc_title = title.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-      line = '<div style="margin:2px 0"><a href="/tune/%s">%s</a>' % (tune_name, esc_title)
+      esc_title = Esc(title)
+      line = '<div style="margin:2px 0"><a href="/tune/%s">%s</a>' % (Esc(tune_name), esc_title)
       if is_own:
-        line += (' <a href="/profile/%s/delete-tune/%s" '
-                 'style="color:#c00;text-decoration:none;font-weight:bold;margin-left:6px" '
-                 'title="Delete tune" '
-                 'onclick="event.preventDefault();var el=this;siteConfirm(\'Delete %s?\',function(){window.location=el.href})">&times;</a>' % (
-                   uid, tune_name, esc_title.replace("'", "\\'")))
+        line += _ConfirmPostLink('/profile/%s/delete-tune/%s' % (uid, tune_name),
+                                 'Delete %s?' % esc_title, 'Delete tune')
       line += '</div>'
       parts.append(line)
 
@@ -13854,8 +14060,8 @@ def profile_page(uid):
     if is_own:
       parts.append('<div style="margin:2px 0">%s</div>' % _AddEventWidget())
     for title, event_name, coowner_only, is_private in user_events:
-      esc_title = title.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-      line = '<div style="margin:2px 0"><a href="/event/%s">%s</a>' % (event_name, esc_title)
+      esc_title = Esc(title)
+      line = '<div style="margin:2px 0"><a href="/event/%s">%s</a>' % (Esc(event_name), esc_title)
       if coowner_only:
         line += ' <span style="color:#888;font-size:0.85em">(co-owner)</span>'
       if is_private:
@@ -13864,11 +14070,8 @@ def profile_page(uid):
         else:
           line += ' <span style="color:#999;font-style:italic;font-size:0.85em">(Private)</span>'
       if is_own and not coowner_only:
-        line += (' <a href="/profile/%s/delete-event/%s" '
-                 'style="color:#c00;text-decoration:none;font-weight:bold;margin-left:6px" '
-                 'title="Delete event" '
-                 'onclick="event.preventDefault();var el=this;siteConfirm(\'Delete %s?\',function(){window.location=el.href})">&times;</a>' % (
-                   uid, event_name, esc_title.replace("'", "\\'")))
+        line += _ConfirmPostLink('/profile/%s/delete-event/%s' % (uid, event_name),
+                                 'Delete %s?' % esc_title, 'Delete event')
       line += '</div>'
       parts.append(line)
 
@@ -13936,8 +14139,8 @@ def profile_page(uid):
         else:
           target_label = tune_title + ' (in set)'
 
-      esc_text = text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('\n', '<br>')
-      esc_label = target_label.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+      esc_text = Esc(text).replace('\n', '<br>')
+      esc_label = Esc(target_label)
       time_str = time.strftime('%b %d, %Y', time.localtime(timestamp)) if timestamp else ''
       public_str = ' &middot; <i>public</i>' if is_public else ''
 
@@ -13951,7 +14154,7 @@ def profile_page(uid):
           esc_label, time_str, public_str)
       else:
         line += '<div style="font-size:0.85em;color:#888">on <a href="%s" style="color:#888">%s</a> &middot; %s%s' % (
-          target_link, esc_label, time_str, public_str)
+          Esc(target_link), esc_label, time_str, public_str)
       if is_own or is_admin:
         line += (' <a href="#" class="profile-note-delete" data-owner="%s" data-note-id="%d" '
                  'style="color:#c00;text-decoration:none;font-weight:bold;margin-left:6px" '
@@ -14258,7 +14461,7 @@ def _ProfileJS(uid, profile_email):
 })();
 </script>'''
 
-@app.route('/profile/<uid>/delete-tune/<tune_name>')
+@app.route('/profile/<uid>/delete-tune/<tune_name>', methods=['POST'])
 def profile_delete_tune(uid, tune_name):
   """Delete a tune from the profile page."""
   profile_email = _EmailFromHash(uid)
@@ -14292,7 +14495,7 @@ def profile_delete_tune(uid, tune_name):
 
   return redirect('/profile/%s' % uid, code=303)
 
-@app.route('/profile/<uid>/delete-event/<event_name>')
+@app.route('/profile/<uid>/delete-event/<event_name>', methods=['POST'])
 def profile_delete_event(uid, event_name):
   """Soft-delete an event from the profile page."""
   profile_email = _EmailFromHash(uid)
@@ -14388,6 +14591,8 @@ def ajax_profile_request_editor():
     return json.dumps({'ok': False, 'error': 'Already an editor or admin.'})
   if HasPendingEditorRequest(email):
     return json.dumps({'ok': False, 'error': 'Request already pending.'})
+  if not CheckActionRate('editor-request', email):
+    return json.dumps({'ok': False, 'error': 'Too many requests: please try again later.'}), 429
   CreateEditorRequest(email)
   job_id = None
   try:
@@ -14555,12 +14760,26 @@ def ajax_profile_change_email():
 
   return json.dumps({'ok': True, 'job_id': job_id})
 
+def _OneLineHeader(value):
+  """Collapse every line break in an email header value (a subject made
+  from a tune or event title, a display name) to a space, so the value
+  can't end the header and add others."""
+  if value is None:
+    return value
+  if isinstance(value, unicode):
+    pattern = u'[\r\n\x0b\x0c\x1c-\x1e\x85  ]+'
+  else:
+    pattern = '[\r\n\x0b\x0c\x1c-\x1e]+'
+  return ' '.join(re.split(pattern, value)).strip()
+
 def _SendEmail(to_email, subject, body, job_id=None):
   """Send an email via SMTP.
   On Linux, shells out to system Python 3 for SSL support since the
   Python 2.7 virtualenv lacks it.
   If job_id is provided (Linux only): writes status to a job file and
   does not wait for the subprocess — it outlives the CGI process."""
+  subject = _OneLineHeader(subject)
+  utils.CheckSingleLine(to_email, 'email address')
   config = ReadEmailConfig()
   if not config.get('host'):
     raise Exception('Email not configured')
@@ -14625,6 +14844,9 @@ def _SendEmailsAsync(recipients, subject, body):
   """Send email to multiple recipients via a single detached subprocess.
   Returns a job_id for status polling. On macOS, sends synchronously
   and returns None."""
+  subject = _OneLineHeader(subject)
+  for email in recipients:
+    utils.CheckSingleLine(email, 'email address')
   if sys.platform == 'darwin':
     for email in recipients:
       _SendEmail(email, subject, body)
@@ -15384,6 +15606,21 @@ def GetNotesForTarget(target_type, target_id, viewer_email):
   others.sort(key=lambda x: x[0].get('timestamp', 0), reverse=True)
   return own + others
 
+def SafeLocalPath(target, default='/'):
+  """Return target if it is a path on this site, else default.  Used for
+  every redirect whose destination comes from the request (login target,
+  ?return=, /logout/<path>), so none can send the user to another site:
+  it must start with one '/', and holds no backslash ('/\\evil.com' is
+  '//evil.com' to browsers) and no control character, which browsers
+  strip before reading the URL."""
+  if not target or not isinstance(target, basestring):
+    return default
+  if not target.startswith('/') or target.startswith('//'):
+    return default
+  if '\\' in target or re.search(u'[\x00-\x1f\x7f]', target):
+    return default
+  return target
+
 def Logout():
   """Clear auth session keys."""
   for key in ('email', 'permission_level', 'login_time'):
@@ -15486,6 +15723,52 @@ def LogLogin(action, email, level=None):
 
   with open(kLoginLog, 'a') as f:
     f.write(line)
+
+kRateLimitFile = os.path.join(kConfigDir, 'rate-limits.json')
+
+# (max count, window seconds) per action, checked per user and over all
+# users; see CheckActionRate
+kActionRateLimits = {
+  'ai-analyze':      {'user': (10, 3600), 'global': (40, 3600)},
+  'publish-request': {'user': (5, 3600), 'global': (30, 3600)},
+  'editor-request':  {'user': (3, 86400), 'global': (20, 3600)},
+}
+
+def CheckActionRate(action, user):
+  """Record one use of action by user and return True, or return False
+  without recording it if that would pass the user's or the global limit
+  in kActionRateLimits.  The counts live in kRateLimitFile, under an
+  exclusive lock, since each CGI request is its own process."""
+  import fcntl
+  limits = kActionRateLimits[action]
+  now = time.time()
+  lock_path = kRateLimitFile + '.lock'
+  with open(lock_path, 'a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+      try:
+        with open(kRateLimitFile) as f:
+          data = json.load(f)
+      except (IOError, ValueError):
+        data = {}
+      longest = max(w for _n, w in limits.values())
+      times = [e for e in data.get(action, []) if now - e[0] < longest]
+      user_key = (user or '').lower()
+      max_n, window = limits['user']
+      if len([e for e in times if e[1] == user_key and now - e[0] < window]) >= max_n:
+        return False
+      max_n, window = limits['global']
+      if len([e for e in times if now - e[0] < window]) >= max_n:
+        return False
+      times.append([now, user_key])
+      data[action] = times
+      tmp = kRateLimitFile + '.%d.tmp' % os.getpid()
+      with open(tmp, 'w') as f:
+        json.dump(data, f)
+      os.rename(tmp, kRateLimitFile)
+      return True
+    finally:
+      fcntl.flock(lock, fcntl.LOCK_UN)
 
 def IsRateLimited(email):
   """Return True if per-user or global rate limit exceeded in the last hour.
@@ -15791,7 +16074,8 @@ def EventReloader(sid, editor=False):
           msgs.append('Restored set: %s - %s+Shift+Z to re-replace' % (atitle, ctrl))
       if msgs:
         fade_delay = int((kBannerTimeout - banner_age) * 1000)
-        undo_msg_js = json.dumps(' | '.join(msgs))
+        # Set titles are tune titles, and the message goes into .html()
+        undo_msg_js = JSString(Esc(' | '.join(msgs)))
         ready_calls += """  var hint = $("#set-hint");
   if (hint.length) {
     var origHint = hint.html();
@@ -15873,7 +16157,7 @@ function duplicateEvent() {
     }
   });
 }
-""" % (json.dumps(e.title + ' copy'), sid)
+""" % (JSString(e.title + ' copy'), sid)
   ready_calls += '  $("#dup-btn").on("click", function(ev) { ev.preventDefault(); duplicateEvent(); });\n'
 
   if editor:
@@ -15919,7 +16203,7 @@ function saveDesc() {
     $("#desc-add-link").show();
   }
 }
-""" % (json.dumps(e.description), sid)
+""" % (JSString(e.description), sid)
     ready_calls += """  $("#event-description").on("click", function() { startDescEdit(); });
   $("#desc-add-link").on("click", function(ev) { ev.preventDefault(); startDescEdit(); });
   $("#desc-input").on("input", function() { autoGrow(this); });
@@ -15957,9 +16241,9 @@ function saveDesc() {
   parts.extend([
     """<script>
 %s
-var eventSid = "%s";
+var eventSid = %s;
 var lastOnAir = %d;
-var lastSnapshot = "%s";
+var lastSnapshot = %s;
 function saveScrollAndReload() {
   sessionStorage.setItem("eventScroll_" + eventSid, window.scrollY);
   location.reload();
@@ -16016,7 +16300,7 @@ $(document).ready(function() {
    });
 %s
 });
-</script>""" % (extra_js, sid, e.on_air, initial_snapshot, ready_calls)
+</script>""" % (extra_js, JSString(sid), e.on_air, JSString(initial_snapshot), ready_calls)
 
   ])
 
@@ -16040,7 +16324,7 @@ def LoginButton(target, label="Log in to create or edit events"):
   parts = [CBreak()]
   if label:
     parts.extend([CText(label, bold=1), CBreak(2)])
-  parts.append('<button type="button" class="login-trigger" data-login-target="%s">Login</button>' % target)
+  parts.append('<button type="button" class="login-trigger" data-login-target="%s">Login</button>' % Esc(target))
   parts.append(CBreak(2))
   return CDiv(parts)
 
@@ -16061,7 +16345,7 @@ def FooterAuth():
     role_label = ''
   return CSpan([
     CText('Logged in as: ', bold=1),
-    CText(display_name, href='/profile/%s' % _ProfileHash(email), hclass='user-email-display'),
+    CText(Esc(display_name), href='/profile/%s' % _ProfileHash(email), hclass='user-email-display'),
     role_label,
     CNBSP(2),
     '<button class="footer-logout" type="button" onclick="siteConfirm(\'Do you really want to log out?\',function(){location.href=\'/logout\'+location.pathname})">Logout</button>',
@@ -16983,10 +17267,13 @@ def _TuneInfoPopupBody(obj):
       url = url.strip()
       if not url:
         continue
-      esc = _EscapeHTML(url)
-      parts.append(
-        '<div class="tune-info-ref">Ref: '
-        '<a href="%s" target="_blank" rel="noopener">%s</a></div>' % (esc, esc))
+      esc = Esc(url)
+      if _IsWebURL(url):
+        parts.append(
+          '<div class="tune-info-ref">Ref: '
+          '<a href="%s" target="_blank" rel="noopener">%s</a></div>' % (esc, esc))
+      else:
+        parts.append('<div class="tune-info-ref">Ref: %s</div>' % esc)
   if obj.ref:
     for ref in obj.ref.split('\n'):
       ref = ref.strip()
@@ -17070,6 +17357,11 @@ def _TuneInfoPopupJS():
 })();
 </script>'''
 
+
+def _IsWebURL(url):
+  """True for an http(s) URL, the only kind a tune's references link to
+  (no javascript:, data: and so on)."""
+  return bool(re.match(r'^https?://[^\s"<>]+$', (url or '').strip(), re.IGNORECASE))
 
 def CreateTuneHTML(name, pagetype='both', metadata=False, can_edit=False, can_delete=False, suppress_add_note=False, set_tune_notes='', show_play=False, edit_url=None, info_popup=False):
 
@@ -17167,22 +17459,23 @@ def CreateTuneHTML(name, pagetype='both', metadata=False, can_edit=False, can_de
     tclass = 'tune-title'
 
   if obj.author and metadata:
-    author = CDiv([CText('Author: {}'.format(obj.author), italic=True)])
+    author = CDiv([CText('Author: {}'.format(Esc(obj.author)), italic=True)])
   else:
     author = ''
 
   if obj.structure:
-    structure = CDiv([CText('Structure: {}'.format(obj.structure), italic=True)])
+    structure = CDiv([CText('Structure: {}'.format(Esc(obj.structure)), italic=True)])
   else:
     structure = ''
 
   if obj.origin and metadata:
-    origin = CDiv([CText('Origin: {}'.format(obj.origin), italic=True)])
+    origin = CDiv([CText('Origin: {}'.format(Esc(obj.origin)), italic=True)])
   else:
     origin = ''
 
   if obj.history and metadata:
-    history = CParagraph(obj.history)
+    # Histories use a few inline tags (<i>, <br>); allow those only
+    history = CParagraph(SanitizeInlineHTML(obj.history))
   else:
     history = ''
 
@@ -17191,7 +17484,10 @@ def CreateTuneHTML(name, pagetype='both', metadata=False, can_edit=False, can_de
     url_list = obj.url.split('\n')
     for i, url in enumerate(url_list):
       urls.append(CText('Ref: '))
-      urls.append(CText(url, href=url))
+      if _IsWebURL(url):
+        urls.append(CText(Esc(url), href=Esc(url)))
+      else:
+        urls.append(CText(Esc(url)))
       urls.append(CBreak())
     urls = CDiv(''.join([str(u) for u in urls]), style='font-size:95%; padding-top:0.5em')
   else:
@@ -17202,7 +17498,7 @@ def CreateTuneHTML(name, pagetype='both', metadata=False, can_edit=False, can_de
     ref_list = obj.ref.split('\n')
     for i, ref in enumerate(ref_list):
       refs.append(CText('Ref: '))
-      refs.append(CText(ref))
+      refs.append(CText(Esc(ref)))
       refs.append(CBreak())
     refs = CDiv(''.join([str(r) for r in refs]), style='font-size:95%; padding-top:0.5em')
   else:
@@ -17229,11 +17525,11 @@ def CreateTuneHTML(name, pagetype='both', metadata=False, can_edit=False, can_de
   notes_section = _RenderNotesSection('tune', name, can_make_public) if metadata else ''
 
   if edit_url:
-    edit_link = ' <a href="%s" style="color:#999;font-style:italic;font-weight:normal;font-size:16px;vertical-align:middle;margin-left:0.3em">Edit</a>' % edit_url
+    edit_link = ' <a href="%s" style="color:#999;font-style:italic;font-weight:normal;font-size:16px;vertical-align:middle;margin-left:0.3em">Edit</a>' % Esc(edit_url)
   else:
     edit_link = ''
 
-  heading_bits = [title + ' - ' + key_str, klass] + action_icons
+  heading_bits = [Esc(title + ' - ' + key_str), klass] + action_icons
   if edit_link:
     heading_bits.append(edit_link)
 
@@ -17603,7 +17899,7 @@ def ChordsToHTML(chords, tclass='chords', tune_name=None):
                 if tune_name:
                     extra = dict(data_tune=tune_name, data_cidx=str(chord_idx))
                 chord_idx += 1
-                row.append(CTD(measure, hclass=hclass, **extra))
+                row.append(CTD(Esc(measure), hclass=hclass, **extra))
             if len(row) == target_columns +1 and (i + 1 >= len(part) or part[i+1] != ':|'):
                 row.append(CTD('', hclass='last'))
                 max_line_len = max(max_line_len, len(row))
@@ -17638,10 +17934,10 @@ def ChordsToHTML(chords, tclass='chords', tune_name=None):
         note_class = 'chord-note-only'
     parts = []
     if header_text:
-        parts.append(CDiv(CText(header_text, italic=1), hclass=note_class, style=note_style))
+        parts.append(CDiv(CText(Esc(header_text), italic=1), hclass=note_class, style=note_style))
     parts.append(table)
     if footer_text:
-        parts.append(CDiv(CText(footer_text, italic=1), hclass=note_class, style=note_style))
+        parts.append(CDiv(CText(Esc(footer_text), italic=1), hclass=note_class, style=note_style))
     group_class = 'chord-group' if tclass == 'chords' else 'chord-group-only'
     return CDiv(parts, hclass=group_class)
   

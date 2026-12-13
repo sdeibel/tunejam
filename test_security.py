@@ -77,6 +77,17 @@ class CSecurityTestBase(unittest.TestCase):
       sess['permission_level'] = level
       sess['login_time'] = time.time()
 
+  kCSRFToken = 'c' * 48
+
+  def _Post(self, path, **kw):
+    """POST as the site's own pages do: with the session's CSRF token in
+    the X-CSRF-Token header."""
+    with self.fClient.session_transaction() as sess:
+      sess['csrf_token'] = self.kCSRFToken
+    headers = dict(kw.pop('headers', {}))
+    headers['X-CSRF-Token'] = self.kCSRFToken
+    return self.fClient.post(path, headers=headers, **kw)
+
 
 class CLineBreakSanitizerTests(unittest.TestCase):
 
@@ -139,22 +150,27 @@ class CTokenInjectionTests(CSecurityTestBase):
     for token in ('../x', 'abc', 'g' * 64, ''):
       self.assertEqual(tunejam.ValidateToken(token), None)
 
-  def test_auth_send_refuses_injected_target(self):
-    resp = self.fClient.post('/auth/send', data={
+  def test_auth_send_drops_injected_target(self):
+    # A target that isn't a plain site path is replaced by /events
+    # (SafeLocalPath) before it reaches the token file
+    resp = self._Post('/auth/send', data={
       'email': 'user@example.com', 'target': self.kForgedTarget})
-    self.assertIn('"ok": false', resp.data)
-    self.assertEqual(self._TokenFiles(), [])
-    self.assertEqual(self.fMail, [])
+    self.assertIn('"ok": true', resp.data)
+    files = self._TokenFiles()
+    self.assertEqual(len(files), 1)
+    token = files[0][:-len('.token')]
+    self.assertEqual(tunejam.ValidateToken(token),
+                     ('user@example.com', '/events', 'regular'))
 
   def test_auth_send_refuses_injected_email(self):
-    resp = self.fClient.post('/auth/send', data={
+    resp = self._Post('/auth/send', data={
       'email': 'user@example.com\r\nadmin', 'target': '/events'})
     self.assertIn('"ok": false', resp.data)
     self.assertEqual(self._TokenFiles(), [])
     self.assertEqual(self.fMail, [])
 
   def test_auth_send_plain_request_sends_stubbed_mail(self):
-    resp = self.fClient.post('/auth/send', data={
+    resp = self._Post('/auth/send', data={
       'email': 'user@example.com', 'target': '/events'})
     self.assertIn('"ok": true', resp.data)
     self.assertEqual(len(self._TokenFiles()), 1)
@@ -173,7 +189,7 @@ class CProfileInjectionTests(CSecurityTestBase):
   def test_display_name_route_refuses_injection(self):
     import json
     self._LogIn()
-    resp = self.fClient.post('/ajax/profile/display-name', data=json.dumps(
+    resp = self._Post('/ajax/profile/display-name', data=json.dumps(
       {'display_name': 'Joe\nemail=admin@example.com'}),
       content_type='application/json')
     self.assertEqual(resp.status_code, 400)
@@ -185,7 +201,7 @@ class CProfileInjectionTests(CSecurityTestBase):
   def test_display_name_route_saves_plain_name(self):
     import json
     self._LogIn()
-    resp = self.fClient.post('/ajax/profile/display-name', data=json.dumps(
+    resp = self._Post('/ajax/profile/display-name', data=json.dumps(
       {'display_name': u'Jos\xe9'}), content_type='application/json')
     self.assertTrue(json.loads(resp.data)['ok'])
     self.assertEqual(tunejam.GetDisplayName('user@example.com'), 'Jos\xc3\xa9')
@@ -226,7 +242,7 @@ class CEventAndSpecInjectionTests(CSecurityTestBase):
     event.owner = 'user@example.com'
     event.WriteEvent()
     self._LogIn('user@example.com')
-    resp = self.fClient.post('/event/evt/rename', data={
+    resp = self._Post('/event/evt/rename', data={
       'title': 'New\nowner:attacker@example.com'})
     self.assertEqual(resp.status_code, 400)
     back = utils.CEvent('evt')
@@ -424,6 +440,431 @@ class CSecretKeyTests(CSecurityTestBase):
   def test_cookie_signed_with_current_key_accepted(self):
     sess = self._SessionFromCookie(tunejam.app.secret_key)
     self.assertEqual(sess.get('permission_level'), 'admin')
+
+
+#-----------------------------------------------------------------------
+# Web hardening: escaping, CSRF, POST-only deletes, paths, redirects,
+# ghostscript, email headers, rate limits
+
+class CWebTestBase(CSecurityTestBase):
+  """Also keeps event archives, caches and rate-limit counts in the
+  temporary directory."""
+
+  def setUp(self):
+    CSecurityTestBase.setUp(self)
+    for name in ('events/archive', 'cache/tune', 'cache/tuneset', 'cache/book',
+                 'ai_cache', 'config', 'recordings/archive'):
+      path = os.path.join(self.fTmp, name)
+      if not os.path.isdir(path):
+        os.makedirs(path)
+    self.fPatch.Set(utils, 'kEventArchiveLoc', os.path.join(self.fTmp, 'events', 'archive'))
+    self.fPatch.Set(utils, 'kCacheLoc', os.path.join(self.fTmp, 'cache'))
+    self.fPatch.Set(utils, 'kRecordingsDir', os.path.join(self.fTmp, 'recordings'))
+    self.fPatch.Set(utils, 'kRecordingsArchiveDir', os.path.join(self.fTmp, 'recordings', 'archive'))
+    self.fPatch.Set(tunejam, 'kRateLimitFile', os.path.join(self.fTmp, 'config', 'rate-limits.json'))
+
+  def _Event(self, name='evt', title='Jam', owner='user@example.com', private=0):
+    event = utils.CEvent(name)
+    event.title = title
+    event.owner = owner
+    event.private = private
+    event.WriteEvent()
+    return event
+
+  def _Tune(self, name='sectest', title='Test Reel', owner='user@example.com', **fields):
+    obj = utils.CTune(name)
+    obj.title = title
+    obj.klass = 'reel'
+    obj.key = 'D'
+    obj.meter = '4/4'
+    obj.unit = '1/8'
+    obj.owner = owner
+    obj.raw_notes = '|ABcd|\n'
+    obj.chords = '| D | G |\n'
+    for k, v in fields.items():
+      setattr(obj, k, v)
+    obj.WriteSpec()
+    utils.InvalidateTuneIndex()
+    return obj
+
+
+class CEscapeHelperTests(unittest.TestCase):
+
+  def test_esc(self):
+    self.assertEqual(tunejam.Esc('<a href="x">\'&'), '&lt;a href=&quot;x&quot;&gt;&#39;&amp;')
+    self.assertEqual(tunejam.Esc(None), '')
+    self.assertEqual(tunejam.Esc(u'Caf\xe9'), 'Caf\xc3\xa9')
+    self.assertEqual(tunejam.Esc(3), '3')
+
+  def test_jsstring_cannot_end_script(self):
+    s = tunejam.JSString('</script><script>alert(1)</script>"\'&' + u' ')
+    self.assertNotIn('<', s)
+    self.assertNotIn('>', s)
+    self.assertNotIn('&', s)
+    self.assertNotIn(u' ', s.decode('ascii'))
+    import json
+    self.assertEqual(json.loads(s), u'</script><script>alert(1)</script>"\'& ')
+
+  def test_sanitize_inline_keeps_only_bare_inline_tags(self):
+    out = tunejam.SanitizeInlineHTML('a <i>b</i><br><BR/> <script>x</script> '
+                                     '<i onclick="x">c</i> <a href="javascript:x">d</a>')
+    self.assertIn('<i>b</i><br><br/>', out)
+    self.assertIn('&lt;script&gt;', out)
+    self.assertIn('&lt;i onclick=&quot;x&quot;&gt;', out)
+    self.assertIn('&lt;a href=', out)
+
+  def test_html_classes_escape_quotes_in_attributes(self):
+    s = str(tunejam.CInput(type='text', name='title', value='a" onfocus="x'))
+    self.assertIn('value="a&quot; onfocus=&quot;x"', s)
+    s = str(tunejam.CText('t', href='/x" onclick="y'))
+    self.assertIn('href="/x&quot; onclick=&quot;y"', s)
+    s = str(tunejam.COption('v"x', 'd', False))
+    self.assertIn('value="v&quot;x"', s)
+
+  def test_one_line_header(self):
+    self.assertEqual(tunejam._OneLineHeader('Edit: a\r\nBcc: x@example.com'),
+                     'Edit: a Bcc: x@example.com')
+    self.assertEqual(tunejam._OneLineHeader(u'a b'), u'a b')
+    self.assertEqual(tunejam._OneLineHeader('plain'), 'plain')
+
+
+class CStoredXSSTests(CWebTestBase):
+
+  kPayload = '<script>window.x=1</script><img src=x onerror=alert(1)>"\''
+
+  def test_event_title_escaped_on_event_and_events_pages(self):
+    self._Event(title='Jam ' + self.kPayload)
+    for path in ('/events', '/event/evt', '/watch/evt'):
+      body = self.fClient.get(path).data
+      self.assertNotIn('<script>window.x', body, path)
+      self.assertNotIn('<img src=x', body, path)
+      self.assertIn('&lt;script&gt;window.x=1', body, path)
+
+  def test_event_title_escaped_for_editor(self):
+    self._Event(title='Jam ' + self.kPayload)
+    self._LogIn()
+    body = self.fClient.get('/event/evt').data
+    self.assertNotIn('<script>window.x', body)
+    self.assertNotIn('<img src=x', body)
+
+  def test_tune_fields_escaped_on_tune_and_index_pages(self):
+    self._Tune(title='T ' + self.kPayload, author='A ' + self.kPayload,
+               origin='O ' + self.kPayload, structure='S ' + self.kPayload,
+               history='Kept <i>this</i> ' + self.kPayload,
+               url='javascript:alert(1)\nhttps://example.com/ok', ref='R ' + self.kPayload)
+    for path in ('/tune/sectest', '/index/title', '/index/author', '/index/origin',
+                 '/sets', '/dev'):
+      body = self.fClient.get(path).data
+      self.assertNotIn('<script>window.x', body, path)
+      self.assertNotIn('<img src=x', body, path)
+    body = self.fClient.get('/tune/sectest').data
+    self.assertIn('Kept <i>this</i>', body)
+    self.assertNotIn('href="javascript:', body)
+    self.assertIn('href="https://example.com/ok"', body)
+
+  def test_tune_editor_textareas_and_script_data_escaped(self):
+    self._Tune(history='</textarea><script>window.x=1</script>',
+               raw_notes='|AB</script><script>window.x=2</script>|\n')
+    self._LogIn()
+    body = self.fClient.get('/tune/sectest/edit').data
+    self.assertNotIn('<script>window.x', body)
+    body = self.fClient.get('/tune/sectest').data
+    self.assertNotIn('</script><script>window.x=2', body)
+
+  def test_display_name_escaped(self):
+    self._LogIn()
+    profile = tunejam.GetOrCreateProfile('user@example.com')
+    profile['display_name'] = 'Joe ' + self.kPayload
+    tunejam._WriteProfile(profile)
+    uid = tunejam._ProfileHash('user@example.com')
+    for path in ('/profile/%s' % uid, '/events'):
+      body = self.fClient.get(path).data
+      self.assertNotIn('<script>window.x', body, path)
+      self.assertNotIn('<img src=x', body, path)
+
+  def test_authorize_target_cannot_break_out_of_script(self):
+    body = self.fClient.get('/authorize/events";alert(1);"').data
+    self.assertNotIn('";alert(1);"', body)
+    body = self.fClient.get('/authorize/x</script><script>alert(1)</script>').data
+    self.assertNotIn('<script>alert(1)', body)
+
+  def test_bad_route_names_are_404(self):
+    for path in ("/event/a'b", '/event/a"b', '/tune/a<b', '/watch/x%3Cy',
+                 "/sets/sid/a'b/edit/x"):
+      self.assertEqual(self.fClient.get(path).status_code, 404, path)
+    self.assertEqual(self.fClient.get('/event/no-such-event').status_code, 200)
+
+
+class CCSRFTests(CWebTestBase):
+
+  def test_post_without_token_refused(self):
+    self._Event()
+    self._LogIn()
+    resp = self.fClient.post('/event/evt/rename', data={'title': 'Hijacked'})
+    self.assertEqual(resp.status_code, 400)
+    back = utils.CEvent('evt')
+    back.ReadEvent()
+    self.assertEqual(back.title, 'Jam')
+
+  def test_json_post_without_or_with_wrong_token_refused(self):
+    import json
+    self._LogIn()
+    resp = self.fClient.post('/ajax/profile/display-name', data=json.dumps(
+      {'display_name': 'Evil'}), content_type='text/plain')
+    self.assertEqual(resp.status_code, 400)
+    with self.fClient.session_transaction() as sess:
+      sess['csrf_token'] = 'a' * 48
+    resp = self.fClient.post('/ajax/profile/display-name', data=json.dumps(
+      {'display_name': 'Evil'}), content_type='application/json',
+      headers={'X-CSRF-Token': 'b' * 48})
+    self.assertEqual(resp.status_code, 400)
+    self.assertFalse(json.loads(resp.data)['ok'])
+    self.assertEqual(tunejam.GetDisplayName('user@example.com'), 'Anonymous')
+
+  def test_form_field_token_accepted(self):
+    self._Event()
+    self._LogIn()
+    with self.fClient.session_transaction() as sess:
+      sess['csrf_token'] = 'd' * 48
+    resp = self.fClient.post('/event/evt/rename', data={'title': 'Renamed',
+                                                        'csrf_token': 'd' * 48})
+    self.assertEqual(resp.status_code, 303)
+    back = utils.CEvent('evt')
+    back.ReadEvent()
+    self.assertEqual(back.title, 'Renamed')
+
+  def test_pages_carry_token_in_meta_and_post_forms(self):
+    self._LogIn()
+    body = self.fClient.get('/events').data
+    import re
+    m = re.search(r'<meta name="csrf-token" content="([0-9a-f]{48})">', body)
+    self.assertTrue(m)
+    token = m.group(1)
+    self.assertIn('<form method="POST" action="/event" style="display:inline">'
+                  '<input type="hidden" name="csrf_token" value="%s">' % token, body)
+    self.assertIn('window.sitePost', body)
+    with self.fClient.session_transaction() as sess:
+      self.assertEqual(sess['csrf_token'], token)
+
+  def test_session_cookie_flags(self):
+    resp = self.fClient.get('/events')
+    cookie = [c for c in resp.headers.getlist('Set-Cookie') if c.startswith('session=')][0]
+    self.assertIn('HttpOnly', cookie)
+    self.assertIn('SameSite=Lax', cookie)
+    self.assertNotIn('Secure', cookie)
+    client = tunejam.app.test_client()
+    resp = client.get('/events', base_url='https://localhost')
+    cookie = [c for c in resp.headers.getlist('Set-Cookie') if c.startswith('session=')][0]
+    self.assertIn('Secure', cookie)
+    self.assertIn('SameSite=Lax', cookie)
+
+
+class CPostOnlyDeleteTests(CWebTestBase):
+
+  def test_events_delete_is_post_only(self):
+    self._Event()
+    self._LogIn()
+    self.assertEqual(self.fClient.get('/events/delete/evt').status_code, 405)
+    self.assertTrue(os.path.exists(os.path.join(utils.kEventsLoc, 'evt.evt')))
+    resp = self._Post('/events/delete/evt')
+    self.assertEqual(resp.status_code, 303)
+    self.assertFalse(os.path.exists(os.path.join(utils.kEventsLoc, 'evt.evt')))
+    self.assertEqual(self.fClient.get('/events/undelete/evt').status_code, 405)
+    self._Post('/events/undelete/evt')
+    self.assertTrue(os.path.exists(os.path.join(utils.kEventsLoc, 'evt.evt')))
+
+  def test_profile_deletes_are_post_only(self):
+    self._Event()
+    self._LogIn()
+    tunejam.GetOrCreateProfile('user@example.com')
+    uid = tunejam._ProfileHash('user@example.com')
+    self.assertEqual(self.fClient.get('/profile/%s/delete-event/evt' % uid).status_code, 405)
+    self.assertEqual(self.fClient.get('/profile/%s/delete-tune/sectest' % uid).status_code, 405)
+    self._Post('/profile/%s/delete-event/evt' % uid)
+    self.assertFalse(os.path.exists(os.path.join(utils.kEventsLoc, 'evt.evt')))
+
+  def test_admin_cache_actions_are_post_only(self):
+    self._LogIn('admin@example.com', 'admin')
+    marker = os.path.join(utils.kCacheLoc, 'tune', 'x.png')
+    open(marker, 'w').close()
+    self.assertEqual(self.fClient.get(tunejam.kAdminRoute + '/clear-cache/tune').status_code, 405)
+    self.assertEqual(self.fClient.get(tunejam.kAdminRoute + '/rebuild-books').status_code, 405)
+    self.assertTrue(os.path.exists(marker))
+    resp = self._Post(tunejam.kAdminRoute + '/clear-cache/tune')
+    self.assertIn('Cache Cleared', resp.data)
+    self.assertFalse(os.path.exists(marker))
+    body = self.fClient.get(tunejam.kAdminRoute).data
+    self.assertIn('href="%s/clear-cache/tune" data-post="1"' % tunejam.kAdminRoute, body)
+
+
+class CPathTests(CWebTestBase):
+
+  def test_safe_join(self):
+    base = self.fTmp
+    self.assertEqual(utils.SafeJoin(base, 'a', 'b.png'),
+                     os.path.join(os.path.realpath(base), 'a', 'b.png'))
+    for bad in ('../x', 'a/../../x', '/etc/passwd', '', 'a\x00b'):
+      self.assertRaises(utils.CUnsafePathError, utils.SafeJoin, base, bad)
+
+  def test_is_safe_name(self):
+    for good in ('cambridge-jig', 'st_patricks_day', 'tj-t5-7', 'A1'):
+      self.assertTrue(utils.IsSafeName(good), good)
+    for bad in ('', '..', '../x', 'a/b', 'a.b', 'a b', "a'b", None, 'x' * 101):
+      self.assertFalse(utils.IsSafeName(bad), repr(bad))
+
+  def test_create_event_name_stays_in_events_dir(self):
+    for title in ('/ etc / passwd', '../../ x', u'\xc9t\xe9 jam'.encode('utf-8'), '!!! ???'):
+      name = utils.CreateEvent(title, owner='user@example.com')
+      self.assertTrue(utils.IsSafeName(name), repr(name))
+      self.assertTrue(os.path.exists(os.path.join(utils.kEventsLoc, name + '.evt')))
+
+  def test_static_routes_refuse_traversal(self):
+    self.assertEqual(self.fClient.get('/image/../utils.py').status_code, 404)
+    self.assertEqual(self.fClient.get('/image/%2e%2e/utils.py').status_code, 404)
+    self.assertEqual(self.fClient.get('/js/../tunejam.py').status_code, 404)
+    self.assertEqual(self.fClient.get('/js/nonexistent.js').status_code, 404)
+    self.assertEqual(self.fClient.get('/js/login.js').status_code, 200)
+
+  def test_recording_upload_refuses_bad_name_and_type(self):
+    from StringIO import StringIO
+    self._Tune(owner='user@example.com')
+    self._LogIn()
+    resp = self._Post('/ajax/recording/upload', data={
+      'tune': '../../x', 'is_new': '0', 'file': (StringIO('x'), 'a.wav')})
+    self.assertEqual(resp.status_code, 400)
+    resp = self._Post('/ajax/recording/upload', data={
+      'tune': 'sectest', 'is_new': '0', 'file': (StringIO('x'), 'a.m3u8')})
+    self.assertEqual(resp.status_code, 400)
+    resp = self._Post('/ajax/recording/undo', data={'tune': '../x', 'is_new': '1'})
+    self.assertEqual(resp.status_code, 400)
+
+  def test_is_new_upload_cannot_replace_someone_elses_recording(self):
+    from StringIO import StringIO
+    self._Tune(owner='other@example.com')
+    rec = os.path.join(utils.kRecordingsDir, 'sectest.mp3')
+    with open(rec, 'w') as f:
+      f.write('original')
+    self._LogIn('user@example.com')
+    resp = self._Post('/ajax/recording/upload', data={
+      'tune': 'sectest', 'is_new': '1', 'file': (StringIO('x'), 'a.wav')})
+    self.assertEqual(resp.status_code, 403)
+    resp = self._Post('/ajax/recording/undo', data={'tune': 'sectest', 'is_new': '1'})
+    self.assertEqual(resp.status_code, 403)
+    with open(rec) as f:
+      self.assertEqual(f.read(), 'original')
+
+  def test_ffmpeg_limited_to_local_audio_demuxers(self):
+    self._Tune(owner='user@example.com')
+    self._LogIn()
+    calls = []
+    class CFakeProc(object):
+      returncode = 1
+      def communicate(self):
+        return '', 'stopped'
+    import subprocess
+    self.fPatch.Set(subprocess, 'Popen', lambda cmd, **kw: calls.append(cmd) or CFakeProc())
+    from StringIO import StringIO
+    self._Post('/ajax/recording/upload', data={
+      'tune': 'sectest', 'is_new': '0', 'file': (StringIO('x'), 'a.wav')})
+    self.assertEqual(len(calls), 1)
+    cmd = calls[0]
+    self.assertEqual(cmd[cmd.index('-protocol_whitelist') + 1], 'file')
+    self.assertIn('-format_whitelist', cmd)
+    self.assertNotIn('hls', cmd[cmd.index('-format_whitelist') + 1])
+    self.assertLess(cmd.index('-format_whitelist'), cmd.index('-i'))
+
+
+class CRedirectTests(CWebTestBase):
+
+  def test_safe_local_path(self):
+    for good in ('/events', '/tune/x?return=%2Fevents', '/'):
+      self.assertEqual(tunejam.SafeLocalPath(good), good)
+    for bad in ('//evil.com', '/\\evil.com', 'http://evil.com', 'evil.com',
+                '/\tevil', '/x\ny', '', None, 'javascript:alert(1)'):
+      self.assertEqual(tunejam.SafeLocalPath(bad, '/d'), '/d', repr(bad))
+
+  def test_logout_target_stays_on_site(self):
+    # '/' + '\evil.com' is '/\evil.com', which browsers read as //evil.com
+    resp = self.fClient.get('/logout/%5Cevil.com')
+    self.assertEqual(resp.status_code, 303)
+    location = resp.headers['Location']
+    self.assertNotIn('evil.com', location)
+    self.assertTrue(location.endswith('/'), location)
+    resp = self.fClient.get('/logout/events')
+    self.assertTrue(resp.headers['Location'].endswith('/events'))
+
+  def test_tune_save_return_stays_on_site(self):
+    self._Tune()
+    self._LogIn()
+    resp = self._Post('/tune/sectest/save?return=//evil.com/x', data={'title': 'Test Reel'})
+    self.assertEqual(resp.status_code, 303)
+    self.assertTrue(resp.headers['Location'].endswith('/tune/sectest'), resp.headers['Location'])
+    resp = self._Post('/tune/sectest/save?return=/events', data={'title': 'Test Reel'})
+    self.assertTrue(resp.headers['Location'].endswith('/events'))
+
+  def test_login_link_target_stays_on_site(self):
+    # A token made before the fix may still carry an outside target
+    token = tunejam.GenerateToken('user@example.com', '//evil.com', 'regular')
+    resp = self.fClient.get('/auth/%s' % token)
+    self.assertEqual(resp.status_code, 303)
+    self.assertTrue(resp.headers['Location'].endswith('/events'), resp.headers['Location'])
+
+
+class CGhostscriptTests(unittest.TestCase):
+
+  def test_every_gs_call_is_safer(self):
+    import re
+    with open(utils.__file__.replace('.pyc', '.py')) as f:
+      source = f.read()
+    calls = re.findall(r'gs -[^"\']*', source)
+    self.assertTrue(len(calls) >= 4, calls)
+    for call in calls:
+      self.assertTrue(call.startswith('gs -dSAFER'), call)
+
+  def test_concatenate_quotes_file_names(self):
+    seen = []
+    saved = os.system
+    os.system = lambda cmd: seen.append(cmd) or 0
+    try:
+      utils.ConcatenatePDFFiles(['/tmp/a b.pdf', "/tmp/x'; touch y; '.pdf"], '/tmp/out & z.pdf')
+    finally:
+      os.system = saved
+    self.assertEqual(len(seen), 1)
+    self.assertIn("'/tmp/a b.pdf'", seen[0])
+    self.assertIn("'/tmp/out & z.pdf'", seen[0])
+    self.assertIn('-dSAFER', seen[0])
+
+
+class CRateLimitAndCGITests(CWebTestBase):
+
+  def test_check_action_rate_per_user_and_global(self):
+    self.fPatch.Set(tunejam, 'kActionRateLimits',
+                    {'t': {'user': (2, 3600), 'global': (3, 3600)}})
+    self.assertTrue(tunejam.CheckActionRate('t', 'a@example.com'))
+    self.assertTrue(tunejam.CheckActionRate('t', 'A@example.com'))
+    self.assertFalse(tunejam.CheckActionRate('t', 'a@example.com'))
+    self.assertTrue(tunejam.CheckActionRate('t', 'b@example.com'))
+    self.assertFalse(tunejam.CheckActionRate('t', 'c@example.com'))
+
+  def test_publish_request_mails_admins_once(self):
+    self._Event(private=1)
+    self._LogIn()
+    self.fPatch.Set(tunejam, 'IsTrustedPublisher', lambda email: False)
+    self.fPatch.Set(tunejam, 'CreatePublishRequest', lambda sid, email: None)
+    pending = []
+    self.fPatch.Set(tunejam, 'HasPendingPublishRequest', lambda sid: bool(pending))
+    sent = []
+    self.fPatch.Set(tunejam, '_SendPublishRequestNotification', lambda *a: sent.append(a) or pending.append(1))
+    for i in range(4):
+      self._Post('/event/evt/settings', data={'action': 'toggle_private'})
+    self.assertEqual(len(sent), 1)
+
+  def test_cgi_has_no_cgitb(self):
+    path = os.path.join(_src_dir, 'website', 'tunejam.cgi')
+    with open(path) as f:
+      source = f.read()
+    self.assertNotIn('import cgitb', source)
+    self.assertNotIn('cgitb.enable', source)
 
 
 if __name__ == '__main__':

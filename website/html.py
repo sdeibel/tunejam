@@ -26,6 +26,70 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 #########################################################################
 
 import string
+import json
+
+#-----------------------------------------------------------------------
+# Nothing in this module escapes: every body and attribute value is
+# written as given, since callers pass HTML.  So any text a user can set
+# (tune titles, authors, event titles, notes, names, anything from the
+# request) must go through Esc() before it reaches a tag, and through
+# JSString() before it reaches a <script> or an on* handler (there, as
+# Esc(JSString(x)), since the handler is itself an attribute).
+
+def Esc(text):
+  """Escape text for HTML element content or a quoted attribute value.
+  None gives ''; unicode is returned as UTF-8 bytes, like the rest of the
+  page; other non-strings are str()'d."""
+  if text is None:
+    return ''
+  if isinstance(text, unicode):
+    text = text.encode('utf-8')
+  elif not isinstance(text, str):
+    text = str(text)
+  return (text.replace('&', '&amp;').replace('<', '&lt;')
+              .replace('>', '&gt;').replace('"', '&quot;')
+              .replace("'", '&#39;'))
+
+def JSString(text):
+  """Return text as a JavaScript string literal, quotes included, safe
+  inside a <script> block: '<', '>' and '&' are \\u escapes, so no
+  '</script>' or '<!--' can end the block.  In an on* attribute, also
+  Esc() the result."""
+  if text is None:
+    text = ''
+  if isinstance(text, str):
+    text = text.decode('utf-8', 'replace')
+  elif not isinstance(text, unicode):
+    text = unicode(text)
+  s = json.dumps(text)
+  return (s.replace('<', '\\u003c').replace('>', '\\u003e')
+           .replace('&', '\\u0026'))
+
+def _Attr(value):
+  """An attribute value for a double-quoted attribute: '"' becomes
+  &quot; so no value can end the attribute and add others.  Done for
+  every attribute the classes below write.  '&' is left alone, since
+  callers pass entities (&#9834;) and already-escaped text; '<' and '>'
+  are harmless inside a quoted value."""
+  if isinstance(value, unicode):
+    value = value.encode('utf-8')
+  elif not isinstance(value, str):
+    value = str(value)
+  return value.replace('"', '&quot;')
+
+kSafeInlineTags = ('i', 'b', 'em', 'strong', 'u', 'br', 'p', 'sup', 'sub')
+
+def SanitizeInlineHTML(text):
+  """Escape text, but keep the attribute-free inline tags in
+  kSafeInlineTags (<i>, <br>, ...), as tune histories use them.  Any
+  other tag, and any tag with attributes, is shown as text."""
+  import re
+  if text is None:
+    return ''
+  escaped = Esc(text)
+  pattern = r'&lt;(/?)(%s)\s*(/?)&gt;' % '|'.join(kSafeInlineTags)
+  return re.sub(pattern, lambda m: '<%s%s%s>' % (m.group(1), m.group(2).lower(), m.group(3)),
+                escaped, flags=re.IGNORECASE)
 
 #-----------------------------------------------------------------------
 def MakeHTMLColor(color):
@@ -77,7 +141,7 @@ class CTag:
     tattribs = []
     for a in anames:
       if a not in self.kAttribOnlyTags:
-        tattribs.append('%s="%s"' % (a.replace('_', '-'), str(attribs[a])))
+        tattribs.append('%s="%s"' % (a.replace('_', '-'), _Attr(attribs[a])))
       else:
         tattribs.append(a)
     tattribs = ' '.join(tattribs)
@@ -263,14 +327,14 @@ class CH(CTD):
     CTag.__init__(self, 'th', body, **attribs)
 
     if attribs.has_key('hclass') and attribs['hclass'] is not None:
-      hclass = ' class="%s"' % attribs['hclass']
+      hclass = ' class="%s"' % _Attr(attribs['hclass'])
     else:
       hclass = ''
     if attribs.has_key('id'):
-      id = ' id="%s"' % attribs['id']
+      id = ' id="%s"' % _Attr(attribs['id'])
     else:
       id = ''
-      
+
     self.start = '<h%i%s%s>' % (title_level, hclass, id)
     self.end = '</h%i>' % title_level
     
@@ -289,14 +353,14 @@ class CText(CTag):
       body = ''.join([str(s) for s in body])
       
     if attribs.has_key('hclass') and attribs['hclass'] is not None:
-      hclass = ' class="%s"' % attribs['hclass']
+      hclass = ' class="%s"' % _Attr(attribs['hclass'])
     else:
       hclass = ''
     if attribs.has_key('id') and attribs['id'] is not None:
-      id = ' id="%s"' % attribs['id']
+      id = ' id="%s"' % _Attr(attribs['id'])
     else:
       id = ''
-      
+
     nospan = 'nospan' in attribs
     if nospan:
       del attribs['nospan']
@@ -306,27 +370,27 @@ class CText(CTag):
       start.append('<span%s%s>' % (hclass, id))
     
     if attribs.has_key('onclick') and attribs['onclick']:
-      onclick = ' onClick="%s"' % attribs['onclick']
+      onclick = ' onClick="%s"' % _Attr(attribs['onclick'])
     else:
       onclick = ''
 
     if attribs.has_key('href') and attribs['href']:
-      start.append('<a href="%s"%s%s%s>' % (attribs['href'], hclass, id, onclick))
+      start.append('<a href="%s"%s%s%s>' % (_Attr(attribs['href']), hclass, id, onclick))
     if attribs.has_key('hname'):
-      start.append('<a name="%s">' % attribs['hname'])
+      start.append('<a name="%s">' % _Attr(attribs['hname']))
     if attribs.has_key('title_level'):
       start.append('<h%s%s%s>' % (attribs['title_level'], hclass, id))
     had_font = 0
     if attribs.has_key('font') or attribs.has_key('size') or attribs.has_key('color'):
       start.append('<font')
       if attribs.has_key('font'):
-        start.append(' name="%s"' % attribs['font'])
+        start.append(' name="%s"' % _Attr(attribs['font']))
         del attribs['font']
       if attribs.has_key('size'):
-        start.append(' size="%s"' % str(attribs['size']))
+        start.append(' size="%s"' % _Attr(attribs['size']))
         del attribs['size']
       if attribs.has_key('color'):
-        start.append(' color="%s"' % attribs['color'])
+        start.append(' color="%s"' % _Attr(attribs['color']))
         del attribs['color']
       start.append('>')
       had_font = 1
@@ -452,19 +516,19 @@ class CImage(CTag):
     if self.href is not None:
       hattribs = []
       if self.onclick is not None:
-        hattribs.append('onclick="%s"' % self.onclick)
+        hattribs.append('onclick="%s"' % _Attr(self.onclick))
       if self.onmouseover is not None:
-        hattribs.append('onmouseover="%s"' % self.onmouseover)
+        hattribs.append('onmouseover="%s"' % _Attr(self.onmouseover))
       if self.onmouseout is not None:
-        hattribs.append('onmouseout="%s"' % self.onmouseout)
+        hattribs.append('onmouseout="%s"' % _Attr(self.onmouseout))
       if self.hclass is not None:
-        hattribs.append('class="%s"' % self.hclass)
+        hattribs.append('class="%s"' % _Attr(self.hclass))
       if self.id is not None:
-        hattribs.append('id="%s"' % self.id)        
+        hattribs.append('id="%s"' % _Attr(self.id))
       hattribs = ' '.join(hattribs)
       if len(hattribs) > 0:
         hattribs = ' ' + hattribs
-      img = '<a href="%s"%s>%s</a>' % (self.href, hattribs, img)
+      img = '<a href="%s"%s>%s</a>' % (_Attr(self.href), hattribs, img)
     return img
   
 #-----------------------------------------------------------------------
@@ -561,7 +625,7 @@ class COption:
       self.selected = ''
     
   def __str__(self):
-    return '<option value="%s"%s>%s</option>' % (str(self.value), self.selected, self.desc)
+    return '<option value="%s"%s>%s</option>' % (_Attr(self.value), self.selected, self.desc)
 
 #-----------------------------------------------------------------------
 class CTextArea(CTag):

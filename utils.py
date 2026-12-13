@@ -267,6 +267,8 @@ class CTune:
         fullpath = self._GetSpecFile()
         if fullpath is None:
             # New tune: create the file
+            if not IsSafeName(self.name):
+                raise CUnsafePathError('Bad tune name: %r' % (self.name,))
             fn = self.name + '.spec'
             fullpath = os.path.join(kDatabaseDir, fn)
 
@@ -364,6 +366,8 @@ class CTune:
 
     def _GetSpecFile(self):
 
+        if not IsSafeName(self.name):
+            return None
         fn = self.name + '.spec'
         fullpath = os.path.join(kDatabaseDir, fn)
         if os.path.isfile(fullpath):
@@ -423,6 +427,8 @@ class CTune:
     
     def GetRecording(self):
         # Prefer mp3 because idiotically m4a does not work in Safari
+        if not IsSafeName(self.name):
+            return None, None, None
         for enc in ['.mp3', '.m4a']:
             recording = os.path.join(kRecordingsDir, self.name+enc)
             if os.path.isfile(recording):
@@ -591,7 +597,7 @@ M:%(meter)s
             return png_file
 
         bindir = '%s/bin' % kBaseDir
-        cmd = 'PATH=$PATH:%s gs -dBATCH -dNOPAUSE -q -sDEVICE=pngmono -r%i -dEPSCrop -sOutputFile=%s %s' % (bindir, density, png_file, eps_file)
+        cmd = 'PATH=$PATH:%s gs -dSAFER -dBATCH -dNOPAUSE -q -sDEVICE=pngmono -r%i -dEPSCrop -sOutputFile=%s %s' % (bindir, density, _ShQuote(png_file), _ShQuote(eps_file))
         os.system(cmd)
 
         if not os.path.exists(png_file):
@@ -608,7 +614,7 @@ M:%(meter)s
             return png_file
 
         bindir = '%s/bin' % kBaseDir
-        cmd = 'PATH=$PATH:%s gs -dBATCH -dNOPAUSE -q -sDEVICE=pngmono -r%i -dEPSCrop -sOutputFile=%s %s' % (bindir, density, png_file, eps_file)
+        cmd = 'PATH=$PATH:%s gs -dSAFER -dBATCH -dNOPAUSE -q -sDEVICE=pngmono -r%i -dEPSCrop -sOutputFile=%s %s' % (bindir, density, _ShQuote(png_file), _ShQuote(eps_file))
         os.system(cmd)
 
         if not os.path.exists(png_file):
@@ -631,9 +637,9 @@ M:%(meter)s
         ps_file = ABCToPostscript(abc, width='7in')
 
         bindir = '%s/bin' % kBaseDir
-        cmd = ("PATH=$PATH:%s gs -dBATCH -dNOPAUSE -q -sDEVICE=pdfwrite "
+        cmd = ("PATH=$PATH:%s gs -dSAFER -dBATCH -dNOPAUSE -q -sDEVICE=pdfwrite "
                "-sPAPERSIZE=letter -dFIXEDMEDIA -dPDFFitPage "
-               "-sOutputFile=%s %s" % (bindir, pdf_file, ps_file))
+               "-sOutputFile=%s %s" % (bindir, _ShQuote(pdf_file), _ShQuote(ps_file)))
         os.system(cmd)
 
         try:
@@ -1779,6 +1785,8 @@ class CEvent:
         else:
             dirname = kEventsLoc
             
+        if not IsSafeName(self.name):
+            return
         fn = os.path.join(dirname, self.name+'.evt')
         if not os.path.exists(fn):
             return
@@ -1820,6 +1828,8 @@ class CEvent:
                 self.stats[curr_set].append(float(l.strip()))
         
     def WriteEvent(self):
+        if not IsSafeName(self.name):
+            raise CUnsafePathError('Bad event name: %r' % (self.name,))
         fn = os.path.join(kEventsLoc, self.name+'.evt')
         # Every value below is one line of the file: refuse line breaks
         # (CheckSingleLine) before opening it, so a bad value can neither
@@ -2021,9 +2031,11 @@ def TuneInUseBy(tune_name):
 
 def CreateEvent(title, owner=None):
 
+    # The file name is the title's initials, keeping only ASCII letters
+    # and digits so no title can make a path outside kEventsLoc
     parts = title.split()
-    first = [p[0] for p in parts]
-    name = ''.join(first).lower()
+    first = [p[0] for p in parts if p[0] in string.ascii_letters + string.digits]
+    name = ''.join(first).lower()[:40] or 'event'
     event_file = os.path.join(kEventsLoc, name+'.evt')
     i = 0
     while os.path.exists(event_file):
@@ -2191,7 +2203,7 @@ def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None):
     if os.path.exists(target):
         os.unlink(target)
     
-    cmdline = [kExecutable, fn, svg_arg, '-O', target]
+    cmdline = [kExecutable, _ShQuote(fn), svg_arg, '-O', _ShQuote(target)]
     cmdline = ' '.join(cmdline)
 
     os.system(cmdline)
@@ -2216,11 +2228,18 @@ def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None):
     os.remove(fn)
     return target
 
+def _ShQuote(path):
+    """Quote one argument for an os.system() command line.  -dSAFER on
+    every gs call keeps PostScript from reading or writing other files or
+    running commands; quoting keeps a tune or event name in a path from
+    being read by the shell."""
+    import pipes
+    return pipes.quote(path)
+
 def ConcatenatePDFFiles(files, target):
     bindir = '%s/bin' % kBaseDir
-    cmd = "PATH=$PATH:%s gs -dBATCH -dNOPAUSE -q -sDEVICE=pdfwrite -sOutputFile=%s " % (bindir, target)
-    cmd += ' '.join(files)
-    cmd = cmd.replace('&', '\\&')
+    cmd = "PATH=$PATH:%s gs -dSAFER -dBATCH -dNOPAUSE -q -sDEVICE=pdfwrite -sOutputFile=%s " % (bindir, _ShQuote(target))
+    cmd += ' '.join([_ShQuote(f) for f in files])
     os.system(cmd)
     
 def GetWatchFiles(book):
@@ -2326,6 +2345,32 @@ def NormalizeNewlines(value):
     if not value:
         return value
     return value.replace('\r\n', '\n').replace('\r', '\n')
+
+# Names of tunes (db/<name>.spec, recordings/<name>.mp3) and events
+# (events/<name>.evt): letters, digits, '_' and '-' only, so a name taken
+# from a request can never reach another directory.
+_kSafeNameRe = _re.compile(r'^[A-Za-z0-9_-]{1,100}$')
+
+def IsSafeName(name):
+    """True if name is a valid tune or event file name (see _kSafeNameRe)."""
+    return isinstance(name, basestring) and bool(_kSafeNameRe.match(name))
+
+class CUnsafePathError(ValueError):
+    """Raised by SafeJoin for a path that would leave its base directory."""
+
+def SafeJoin(base, *parts):
+    """os.path.join(base, *parts), but raise CUnsafePathError unless the
+    result, with symlinks and '..' resolved, is inside base.  Use it for
+    every file path built from request data."""
+    for part in parts:
+        if not isinstance(part, basestring) or not part or '\x00' in part \
+           or os.path.isabs(part):
+            raise CUnsafePathError('Unsafe path: %r' % (part,))
+    real_base = os.path.realpath(base)
+    path = os.path.realpath(os.path.join(real_base, *parts))
+    if not path.startswith(real_base + os.sep):
+        raise CUnsafePathError('Unsafe path: %r' % (parts,))
+    return path
 
 def error(txt):
     if kCGI:
