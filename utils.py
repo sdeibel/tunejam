@@ -367,6 +367,7 @@ class CTune:
     def _GetSpecFile(self):
 
         if not IsSafeName(self.name):
+            WarnUnsafeName('tune', self.name, kDatabaseDir, ('.spec',))
             return None
         fn = self.name + '.spec'
         fullpath = os.path.join(kDatabaseDir, fn)
@@ -428,6 +429,7 @@ class CTune:
     def GetRecording(self):
         # Prefer mp3 because idiotically m4a does not work in Safari
         if not IsSafeName(self.name):
+            WarnUnsafeName('recording', self.name, kRecordingsDir, ('.mp3', '.m4a'))
             return None, None, None
         for enc in ['.mp3', '.m4a']:
             recording = os.path.join(kRecordingsDir, self.name+enc)
@@ -1786,6 +1788,7 @@ class CEvent:
             dirname = kEventsLoc
             
         if not IsSafeName(self.name):
+            WarnUnsafeName('event', self.name, dirname, ('.evt',))
             return
         fn = os.path.join(dirname, self.name+'.evt')
         if not os.path.exists(fn):
@@ -2354,6 +2357,33 @@ _kSafeNameRe = _re.compile(r'^[A-Za-z0-9_-]{1,100}$')
 def IsSafeName(name):
     """True if name is a valid tune or event file name (see _kSafeNameRe)."""
     return isinstance(name, basestring) and bool(_kSafeNameRe.match(name))
+
+_gWarnedUnsafe = set()
+
+def WarnUnsafeName(kind, name, dirname, exts):
+    """Call where a name failing IsSafeName is skipped: if a file of that
+    name (with one of exts) exists in dirname, write a warning to stderr
+    (the Apache error log under CGI), once per process, so data hidden by
+    the rule shows up in the log instead of silently vanishing.  Names
+    that couldn't be a plain file in dirname are ignored, and nothing is
+    returned, so a request can't use this to probe the file system."""
+    if not isinstance(name, basestring) or not name or '\x00' in name \
+       or name in ('.', '..') or os.path.basename(name) != name:
+        return
+    for ext in exts:
+        path = os.path.join(dirname, name + ext)
+        if path in _gWarnedUnsafe:
+            continue
+        try:
+            exists = os.path.isfile(path)
+        except (OSError, ValueError, UnicodeError):
+            continue
+        if exists:
+            _gWarnedUnsafe.add(path)
+            sys.stderr.write('tunejam warning: skipping %s %r: file %s exists but its '
+                             'name fails utils.IsSafeName (letters, digits, _ and - '
+                             'only); rename it to make it visible again\n'
+                             % (kind, name, path))
 
 class CUnsafePathError(ValueError):
     """Raised by SafeJoin for a path that would leave its base directory."""

@@ -799,6 +799,67 @@ class CPathTests(CWebTestBase):
       self.assertTrue(utils.IsSafeName(name), repr(name))
       self.assertTrue(os.path.exists(os.path.join(utils.kEventsLoc, name + '.evt')))
 
+  def _CaptureStderr(self):
+    from StringIO import StringIO
+    err = StringIO()
+    self.fPatch.Set(sys, 'stderr', err)
+    self.fPatch.Set(utils, '_gWarnedUnsafe', set())
+    return err
+
+  def test_skipped_unsafe_names_are_logged(self):
+    # Data written before the safe-name rule (an event id "c&wt", the
+    # Christmas event lost on 2026-12-13) is skipped, but the skip is
+    # written to stderr (the Apache error log), once per file
+    err = self._CaptureStderr()
+    with open(os.path.join(utils.kEventsLoc, 'c&wt.evt'), 'w') as f:
+      f.write('Christmas & Winter Tunes\n\n0\n')
+    utils.WriteEventOrder({'active': ['c&wt'], 'older': []})
+    with open(os.path.join(utils.kDatabaseDir, 'old.tune.spec'), 'w') as f:
+      f.write('T:Old\n')
+    with open(os.path.join(utils.kRecordingsDir, 'old.tune.mp3'), 'w') as f:
+      f.write('x')
+    self._LogIn('admin@example.com', 'admin')
+    self.assertEqual(self.fClient.get('/events').status_code, 200)
+    event = utils.CEvent('c&wt')
+    event.ReadEvent()
+    self.assertIsNone(utils.CTune('old.tune')._GetSpecFile())
+    self.assertEqual(utils.CTune('old.tune').GetRecording(), (None, None, None))
+    lines = err.getvalue().splitlines()
+    self.assertEqual(len([l for l in lines if "event 'c&wt'" in l]), 1, lines)
+    self.assertEqual(len([l for l in lines if "tune 'old.tune'" in l]), 1, lines)
+    self.assertEqual(len([l for l in lines if "recording 'old.tune'" in l]), 1, lines)
+
+  def test_unsafe_names_without_files_are_not_logged(self):
+    # Names from requests that match no file, or that aren't a plain file
+    # name, say nothing: the warning can't be used to probe paths
+    err = self._CaptureStderr()
+    open(os.path.join(self.fTmp, 'outside.evt'), 'w').close()
+    for name in ('../outside', 'no&such', '..', '', 'a\x00b', 'x' * 101):
+      utils.CEvent(name).ReadEvent()
+      utils.CTune(name)._GetSpecFile()
+    self.assertEqual(err.getvalue(), '')
+
+  def test_private_event_keeps_its_place_when_others_view_events(self):
+    self._Event('first', owner='other@example.com')
+    self._Event('secret', owner='other@example.com', private=1)
+    self._Event('last', owner='other@example.com')
+    utils.WriteEventOrder({'active': ['first', 'secret', 'last'], 'older': []})
+    self.assertEqual(self.fClient.get('/events').status_code, 200)
+    self._LogIn('user@example.com')
+    self.assertEqual(self.fClient.get('/events').status_code, 200)
+    self.assertEqual(utils.ReadEventOrder()['active'], ['first', 'secret', 'last'])
+
+  def test_new_tune_name_from_long_title_is_safe(self):
+    self._LogIn('admin@example.com', 'admin')
+    title = 'The ' + 'Very ' * 40 + 'Long Reel'
+    resp = self._Post('/tune/new/create', data={
+      'title': title, 'klass': 'reel', 'key': 'D', 'meter': '4/4', 'unit': '1/8',
+      'raw_notes': '|ABcd|', 'chords': '| D |'})
+    self.assertIn(resp.status_code, (302, 303))
+    specs = [fn for fn in os.listdir(utils.kDatabaseDir) if fn.endswith('.spec')]
+    self.assertEqual(len(specs), 1, specs)
+    self.assertTrue(utils.IsSafeName(specs[0][:-5]), specs[0])
+
   def test_static_routes_refuse_traversal(self):
     self.assertEqual(self.fClient.get('/image/../utils.py').status_code, 404)
     self.assertEqual(self.fClient.get('/image/%2e%2e/utils.py').status_code, 404)

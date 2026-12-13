@@ -2620,7 +2620,8 @@ def tune_new_create():
   filename = re.sub(r'[^a-z0-9\s]', '', filename)
   filename = re.sub(r'\s+', '_', filename)
   filename = re.sub(r'_+', '_', filename)
-  filename = filename.strip('_')
+  # utils.IsSafeName allows at most 100 characters
+  filename = filename[:100].strip('_')
 
   if not filename:
     return redirect('/tune/new', code=303)
@@ -12471,12 +12472,15 @@ def events(delete=None, undelete=None):
                "and all the participating devices (ipads, phones, laptops, etc) will update "
                "as the event changes.")
 
-  all_events = utils.ReadEvents()
-  all_events = [e for e in all_events if not e.private or CanViewEvent(e)]
+  every_event = utils.ReadEvents()
+  all_events = [e for e in every_event if not e.private or CanViewEvent(e)]
   events_by_name = {e.name: e for e in all_events}
 
+  # Sync the order with every event on disk, not only those this visitor
+  # can see: otherwise anyone who can't see a private event drops it from
+  # _order.json, and it comes back at the end of the list later
   order = utils.ReadEventOrder()
-  if utils.EnsureEventOrder(all_events, order):
+  if utils.EnsureEventOrder(every_event, order):
     utils.WriteEventOrder(order)
 
   # Auto-demote stale active events (last active > 2 years ago)
