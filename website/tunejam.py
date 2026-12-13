@@ -155,12 +155,18 @@ def _check_digest():
 @app.after_request
 def _set_cache_headers(response):
   """HTML pages: revalidate on every visit so cache-bust hashes stay current.
-  Static assets (CSS, JS, images, recordings) set their own Cache-Control."""
+  Static assets (CSS, JS, images, recordings) set their own Cache-Control.
+
+  Pages are rendered per session (login state, permissions, owned items),
+  so they must never be served from a cache: a max-age here made the
+  browser show its cached logged-out copy of the page right after the
+  login redirect, so logging in appeared to do nothing."""
   if 'Cache-Control' not in response.headers:
     if 300 <= response.status_code < 400:
       response.headers['Cache-Control'] = 'no-cache, no-store'
     else:
-      response.headers['Cache-Control'] = 'public, max-age=300'
+      response.headers['Cache-Control'] = 'private, no-cache'
+    response.vary.add('Cookie')
   return response
 
 kMenu = [
