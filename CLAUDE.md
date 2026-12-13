@@ -22,7 +22,7 @@ Runs Flask on `0.0.0.0:60080` with debug/reload enabled.
 
 On macOS the automatic notification digest (the `_check_digest` before_request hook) does not send unless `TUNEJAM_DEV_DIGEST=1` is set, so dev and test-client runs don't mail real admins. Other email paths (login links, the admin "Send now" button) still send real mail from dev: stub `_SendEmail` in tests.
 
-**Production**: Apache CGI via `website/tunejam.cgi` — uses the production virtualenv Python.
+**Production**: Apache CGI via `website/tunejam.cgi` — uses the production virtualenv Python. The vhost (`/etc/httpd/conf/httpd-le-ssl.conf` on the server) maps only that one script (`ScriptAlias /cgi-bin/tunejam.cgi`) and rewrites every other URL to it; plain http only redirects to https. `/etc/httpd/conf.d/00-hardening.conf` denies dotfiles and dot directories, `*~`, `*.py` and `*.pyc` on every site, and adds HSTS, nosniff, X-Frame-Options SAMEORIGIN and Referrer-Policy unless the app sets them itself. A new static directory needs its own `Alias` and `<Directory>` grant there.
 
 **Deploying to production** (run as `maint` on server, from `src/`):
 ```
