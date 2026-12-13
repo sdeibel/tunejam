@@ -51,11 +51,13 @@ if [ "$1" = "--test" ]; then
 fi
 
 git add -A
-git commit -m "Auto-commit $(date '+%Y-%m-%d %H:%M')"
+# Quiet when all goes well: the hourly cron mails any output.  Errors
+# still reach stderr.
+git commit -q -m "Auto-commit $(date '+%Y-%m-%d %H:%M')"
 # Let git's own message reach stderr (cron mails or logs it) and exit
 # non-zero: a silenced push once hid two months of rejected backups.
 # The commit stays local, and the next run pushes it with the rest.
-if ! git push; then
+if ! git push -q; then
   echo "data-commit: push failed; commits stay local until a push succeeds" >&2
   exit 1
 fi

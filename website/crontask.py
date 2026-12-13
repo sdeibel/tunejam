@@ -116,6 +116,9 @@ def regenerate_books(force=False, log=True):
 if __name__ == '__main__':
   force = '--force' in sys.argv
   digest_only = '--digest-only' in sys.argv
+  # --quiet (the hourly cron) prints only problems, which go to stderr:
+  # cron mails any output, so routine progress would mail every hour
+  log = '--quiet' not in sys.argv
 
   if digest_only:
     # Only send notification digest (used by Send Now button and before_request hook)
@@ -123,7 +126,7 @@ if __name__ == '__main__':
       tunejam._SendNotificationDigest()
     except Exception as e:
       import traceback
-      print("Notification digest failed: %s" % e)
+      sys.stderr.write("Notification digest failed: %s\n" % e)
       traceback.print_exc()
     sys.exit(0)
 
@@ -131,16 +134,18 @@ if __name__ == '__main__':
   last_regen = _get_last_book_regen()
   elapsed = time.time() - last_regen
   if force or elapsed >= kBookRegenIntervalSeconds:
-    regenerate_books(force=force)
+    regenerate_books(force=force, log=log)
     _set_last_book_regen(time.time())
-  else:
+  elif log:
     hours_ago = elapsed / 3600
     print("Book regeneration: skipping (last run %.1f hours ago)" % hours_ago)
 
   # Send notification digest (12-hour throttle is inside the function)
   try:
-    tunejam._SendNotificationDigest()
+    status = tunejam._SendNotificationDigest()
+    if log:
+      print(status)
   except Exception as e:
     import traceback
-    print("Notification digest failed: %s" % e)
+    sys.stderr.write("Notification digest failed: %s\n" % e)
     traceback.print_exc()

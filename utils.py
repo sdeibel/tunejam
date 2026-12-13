@@ -390,7 +390,11 @@ class CTune:
         for attrib in dir(self):
             if not attrib.startswith('_'):
                 d[attrib] = getattr(self, attrib)
-                
+
+        # For the ABC templates: a .spec with no K: line leaves key None,
+        # which would be written as "K:None"
+        if d.get('key') is None:
+            d['key'] = ''
         d['fullkey'] = self._FullKey()
                 
         return d
@@ -583,6 +587,9 @@ M:%(meter)s
             return None
         
         abc = self.ReadSheetMusic()
+        if abc is None:
+            # Only some tunes have full sheet music (data/tunes/<name>.abc)
+            return None
         target, up_to_date = self._GetCacheFile('sheet.eps')
         if not up_to_date:
             ABCToPostscript(abc, eps=True, target=target, width='7in')
@@ -632,6 +639,9 @@ M:%(meter)s
             return None
 
         abc = self.ReadSheetMusic()
+        if abc is None:
+            # Only some tunes have full sheet music (data/tunes/<name>.abc)
+            return None
         pdf_file, up_to_date = self._GetCacheFile('sheet.pdf')
         if up_to_date:
             return pdf_file
@@ -1873,9 +1883,19 @@ class CEvent:
             lines.append(sid)
             for ptime in self.stats[sid]:
                 lines.append('  ' + str(ptime))
-                
+
+        # Flask form values are unicode, while values read back from the
+        # file are UTF-8 byte strings: encode each line before joining, so
+        # a non-ASCII title or description neither fails the join nor the
+        # write to the byte-mode file
+        encoded = []
+        for line in lines:
+            if isinstance(line, unicode):
+                line = line.encode('utf-8')
+            encoded.append(line)
+
         f = open(fn, 'w')
-        f.write('\n'.join(lines))
+        f.write('\n'.join(encoded))
         f.close()
         
     def TouchLastActive(self):
@@ -2260,7 +2280,8 @@ def ConcatenatePDFFiles(files, target):
     Raises CBookError if there are no files or gs fails."""
     if not files:
         raise CBookError("No PDF files to concatenate into %s" % target)
-    missing = [f for f in files if not os.path.isfile(f)]
+    # A page that couldn't be made is None
+    missing = [str(f) for f in files if f is None or not os.path.isfile(f)]
     if missing:
         raise CBookError("Missing PDF files for %s: %s" % (target, ', '.join(missing)))
     # gs creates this itself, so it gets the process umask (mkstemp's 0600

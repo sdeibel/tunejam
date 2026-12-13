@@ -9812,6 +9812,13 @@ def png(tune):
     abort(404)
   return send_file(png_file, mimetype='image/png')
 
+def _HasSheetMusic(name):
+  """Whether tune name has a .spec and a full sheet music .abc file"""
+  if not utils.IsSafeName(name):
+    return False
+  tune = utils.CTune(name)
+  return tune._GetSpecFile() is not None and tune._GetSheetMusicFile() is not None
+
 @app.route('/sheet/<tune>')
 def sheet(tune):
   tune = utils.CTune(tune)
@@ -10143,12 +10150,18 @@ document.addEventListener('audioPlayerStart', function() {
 def sheet_print(tunes):
   import sheetbook
   tunes = tunes.split('&')
+  # Only tunes with a .spec and full sheet music (most have no .abc)
+  for name in tunes:
+    if not _HasSheetMusic(name):
+      abort(404)
   book = sheetbook.CSheetBook(tunes)
   pdf_file = book.GeneratePDF(include_index=len(tunes) > 1, generate=True)
   return send_file(pdf_file, mimetype='application/pdf')
 
 @app.route('/sheet/abc/<tune>')
 def sheet_abc(tune):
+  if not _HasSheetMusic(tune):
+    abort(404)
   tune = utils.CTune(tune)
   tune.ReadDatabase()
   sheet = Esc(tune.ReadSheetMusic())
@@ -13355,7 +13368,7 @@ def ajax_event_current(sid):
     s.on_air = 0
     s.WriteEvent()
     LogNotification('event', 'Event auto off air (idle 1hr): "%s"' % s.title)
-  content_hash = hashlib.md5((s.title + '\n' + s.description + '\n' + '\n'.join(s.sets)).encode('utf-8')).hexdigest()[:8]
+  content_hash = _EventContentHash(s)
   return s.current_set + '&' + str(len(s.sets)) + '&' + str(s.on_air) + '&' + content_hash
 
 @app.route('/ajax/event/<sid>/setcurrent', methods=['POST'])
@@ -15865,6 +15878,9 @@ def LogNotification(category, message):
     return
   timestamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())
   line = '%s|%s|%s\n' % (timestamp, category, message)
+  if isinstance(line, unicode):
+    # A message built from form values (unicode); the log is UTF-8 bytes
+    line = line.encode('utf-8')
   try:
     cutoff = time.time() - 14 * 86400  # 2 weeks
     if os.path.exists(kNotificationLog) and os.path.getsize(kNotificationLog) > kNotificationLogMaxBytes:
@@ -15948,9 +15964,7 @@ def _SendNotificationDigest():
   now = time.time()
   remaining = kDigestIntervalSeconds - (now - last_sent)
   if remaining > 0:
-    msg = "Notification digest: skipping (%.1f hours until next send)" % (remaining / 3600)
-    sys.stderr.write(msg + '\n')
-    return msg
+    return "Notification digest: skipping (%.1f hours until next send)" % (remaining / 3600)
 
   # Mark as sent immediately to prevent concurrent sends
   _SetLastNotificationSent(now)
@@ -15959,9 +15973,7 @@ def _SendNotificationDigest():
   last_read = _GetLastNotificationRead()
   entries = _ReadNotificationsSince(last_read)
   if not entries:
-    msg = "Notification digest: no new entries since last send"
-    sys.stderr.write(msg + '\n')
-    return msg
+    return "Notification digest: no new entries since last send"
 
   # Group by category
   category_order = ['tune', 'event', 'user', 'admin', 'view']
@@ -16053,10 +16065,22 @@ def _SendNotificationDigest():
   msg = "Notification digest: %d entries, sent to %d admin(s)%s" % (
     len(entries), len(sent_to),
     ' (%s)' % ', '.join(sent_to) if sent_to else '')
-  sys.stderr.write(msg + '\n')
+  # Only failures go to stderr: the hourly cron mails whatever it writes
+  # there, and callers print the returned status when they want it.
   for err in errors:
     sys.stderr.write("Notification digest error: %s\n" % err)
   return msg
+
+def _EventContentHash(event):
+  """Short hash of what an event page shows besides the current set, so
+  a viewer's page reloads when it changes.  The event page and
+  /ajax/event/<sid>/current must compute it the same way.  Values read
+  from the .evt file are UTF-8 byte strings and ones just set from a
+  request are unicode: encode each part, as joining a non-ASCII byte
+  string to unicode raises UnicodeDecodeError."""
+  parts = [event.title, event.description or ''] + list(event.sets)
+  parts = [p.encode('utf-8') if isinstance(p, unicode) else p for p in parts]
+  return hashlib.md5('\n'.join(parts)).hexdigest()[:8]
 
 def EventReloader(sid, editor=False):
 
@@ -16271,7 +16295,7 @@ function saveDesc() {
   });
 """ % (sid, sid)
 
-  content_hash = hashlib.md5((e.title + '\n' + e.description + '\n' + '\n'.join(e.sets)).encode('utf-8')).hexdigest()[:8]
+  content_hash = _EventContentHash(e)
   initial_snapshot = e.current_set + '&' + str(len(e.sets)) + '&' + str(e.on_air) + '&' + content_hash
 
   parts.extend([

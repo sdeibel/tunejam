@@ -7,6 +7,7 @@ No real mail is sent (_SendEmail is stubbed), no network is used (curl is
 replaced by a fake Popen and only IP-literal URLs reach it), and every data
 file written goes to a temporary directory."""
 
+import json
 import os
 import sys
 import shutil
@@ -794,7 +795,8 @@ class CPathTests(CWebTestBase):
       self.assertFalse(utils.IsSafeName(bad), repr(bad))
 
   def test_create_event_name_stays_in_events_dir(self):
-    for title in ('/ etc / passwd', '../../ x', u'\xc9t\xe9 jam'.encode('utf-8'), '!!! ???'):
+    for title in ('/ etc / passwd', '../../ x', u'\xc9t\xe9 jam'.encode('utf-8'),
+                  u'\xc9t\xe9 jam', '!!! ???'):
       name = utils.CreateEvent(title, owner='user@example.com')
       self.assertTrue(utils.IsSafeName(name), repr(name))
       self.assertTrue(os.path.exists(os.path.join(utils.kEventsLoc, name + '.evt')))
@@ -916,6 +918,62 @@ class CPathTests(CWebTestBase):
     self.assertLess(cmd.index('-format_whitelist'), cmd.index('-i'))
 
 
+class CNonASCIIEventTests(CWebTestBase):
+  """Flask hands form and JSON values to the views as unicode, while
+  titles read back from the .evt files are UTF-8 byte strings."""
+
+  kTitle = u'\xc9t\xe9 jam'
+  kRenamed = u'F\xeate d\'hiver'
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    # Run the real notification log, in the temporary directory
+    real = [value for obj, name, value in self.fPatch.fSaved
+            if obj is tunejam and name == 'LogNotification'][0]
+    self.fPatch.Set(tunejam, 'LogNotification', real)
+    self.fLog = os.path.join(self.fTmp, 'config', 'notifications.log')
+    self.fPatch.Set(tunejam, 'kNotificationLog', self.fLog)
+
+  def _ReadEvent(self, sid):
+    event = utils.CEvent(sid)
+    event.ReadEvent()
+    return event
+
+  def test_create_rename_describe_duplicate_with_non_ascii_title(self):
+    self._LogIn('user@example.com')
+    resp = self._Post('/event', data={'title': self.kTitle})
+    self.assertEqual(resp.status_code, 200)
+    sid = utils.ReadEventOrder()['active'][-1]
+    self.assertEqual(self._ReadEvent(sid).title, self.kTitle.encode('utf-8'))
+
+    resp = self._Post('/event/%s/rename' % sid, data={'title': self.kRenamed})
+    self.assertEqual(resp.status_code, 303)
+    self.assertEqual(self._ReadEvent(sid).title, self.kRenamed.encode('utf-8'))
+
+    # The description arrives as unicode while the title is read back
+    # from the file as UTF-8 bytes
+    resp = self._Post('/ajax/event/%s/description' % sid,
+                      data=json.dumps({'description': u'Caf\xe9\nsecond line'}),
+                      content_type='application/json')
+    self.assertEqual(resp.status_code, 200)
+    self.assertEqual(self._ReadEvent(sid).description,
+                     u'Caf\xe9\nsecond line'.encode('utf-8'))
+
+    resp = self._Post('/event/%s/duplicate' % sid, data={'title': self.kTitle + u' 2'})
+    self.assertEqual(resp.status_code, 303)
+    new_sid = resp.headers['Location'].rstrip('/').split('/')[-1]
+    self.assertEqual(self._ReadEvent(new_sid).title, (self.kTitle + u' 2').encode('utf-8'))
+
+    for path in ('/event/%s' % sid, '/events'):
+      resp = self.fClient.get(path)
+      self.assertEqual(resp.status_code, 200, path)
+      self.assertIn(self.kRenamed.encode('utf-8'), resp.data.replace('&#39;', "'"), path)
+
+    with open(self.fLog) as f:
+      log = f.read()
+    self.assertIn(self.kRenamed.encode('utf-8'), log)
+
+
 class CIndexPageTests(CWebTestBase):
 
   def test_tune_without_key_is_listed_on_key_indexes(self):
@@ -949,6 +1007,66 @@ class CIndexPageTests(CWebTestBase):
     obj = utils.CTune(name)
     obj.ReadDatabase()
     return obj.key
+
+  def test_generated_abc_has_no_none_key(self):
+    with open(os.path.join(utils.kDatabaseDir, 'keyless.spec'), 'w') as f:
+      f.write('T:Keyless Reel\nC:reel\nL:1/8\nM:4/4\n--\n|ABcd|\n--\n| D | G |\n')
+    obj = utils.CTune('keyless')
+    obj.ReadDatabase()
+    for abc in (obj.MakeNotes(), obj.MakeNotesLarge(), obj.MakeCardSmall(),
+                obj.MakeCardRing(), obj.MakeFlipBook(0)):
+      self.assertNotIn('None', abc)
+      self.assertIn('\nK:\n', abc)
+    self._Tune(name='keyed', title='Keyed Reel')
+    obj = utils.CTune('keyed')
+    obj.ReadDatabase()
+    self.assertIn('\nK:D\n', obj.MakeNotes())
+
+
+class CSheetMusicPageTests(CWebTestBase):
+  """/sheet/... for tunes with and without full sheet music
+  (data/tunes/<name>.abc), which most tunes don't have"""
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    self.fSheetDir = os.path.join(self.fTmp, 'tunes')
+    os.mkdir(self.fSheetDir)
+    self.fPatch.Set(utils, 'kSheetMusicDir', self.fSheetDir)
+    self._Tune(name='withsheet', title='With Sheet Reel')
+    self._Tune(name='nosheet', title='No Sheet Reel')
+    with open(os.path.join(self.fSheetDir, 'withsheet.abc'), 'w') as f:
+      f.write('X:1\nT:With Sheet Reel\nL:1/8\nM:4/4\nK:D\n|ABcd efga|\n')
+    # Full sheet music but no .spec
+    with open(os.path.join(self.fSheetDir, 'abconly.abc'), 'w') as f:
+      f.write('X:1\nT:ABC Only\nK:D\n|ABcd|\n')
+
+  def test_missing_sheet_music_is_404(self):
+    for path in ('/sheet/print/nosheet', '/sheet/print/abconly', '/sheet/print/nosuchtune',
+                 '/sheet/print/withsheet&nosheet', '/sheet/print/withsheet&',
+                 '/sheet/nosheet', '/sheet/abconly', '/sheet/nosuchtune',
+                 '/sheet/abc/nosheet', '/sheet/abc/abconly', '/sheet/abc/nosuchtune'):
+      resp = self.fClient.get(path)
+      self.assertEqual(resp.status_code, 404, path)
+
+  def test_sheet_music_is_served(self):
+    resp = self.fClient.get('/sheet/print/withsheet')
+    self.assertEqual(resp.status_code, 200)
+    self.assertEqual(resp.mimetype, 'application/pdf')
+    self.assertTrue(resp.data.startswith('%PDF'))
+    resp.close()
+    resp = self.fClient.get('/sheet/withsheet')
+    self.assertEqual(resp.status_code, 200)
+    self.assertEqual(resp.mimetype, 'image/png')
+    resp.close()
+    resp = self.fClient.get('/sheet/abc/withsheet')
+    self.assertEqual(resp.status_code, 200)
+    self.assertIn('With Sheet Reel', resp.data)
+
+  def test_tune_without_sheet_music_makes_no_files(self):
+    obj = utils.CTune('nosheet')
+    self.assertIsNone(obj.MakeSheetMusicPDFFile())
+    self.assertIsNone(obj.MakeSheetMusicEPSFile())
+    self.assertIsNone(obj.MakeSheetMusicPNGFile())
 
 
 class CRedirectTests(CWebTestBase):
