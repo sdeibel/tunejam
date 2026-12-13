@@ -1204,7 +1204,13 @@ class CTuneSet:
             story.append(ttable)
             
             reminder_png_file = tune.MakeNotesPNGFile()
-            reminder_image = Image(reminder_png_file, reminder_width, 2.5*inch, kind='bound', hAlign='LEFT')
+            if reminder_png_file is None:
+                # Notes gs can't render (an empty melody, say): print the
+                # page without them, rather than failing the whole book
+                sys.stderr.write("No melody reminder for tune %s\n" % tune.name)
+                reminder_image = Spacer(reminder_width, 2.5*inch)
+            else:
+                reminder_image = Image(reminder_png_file, reminder_width, 2.5*inch, kind='bound', hAlign='LEFT')
             chords_drawing = tune.MakeChordsDrawing()
             
             # Make sure chords fit in alloted space
@@ -1554,6 +1560,11 @@ class CBook:
         target, up_to_date = self._GetCacheFile('.pdf')
         if (not generate and os.path.exists(target)) or up_to_date:
             return target
+
+        # A book made with metadata_only=True has no pages: gs would turn
+        # the empty list into a blank one-page PDF and cache it
+        if not self.pages:
+            raise CBookError("Book %s has no pages to print" % self.name)
 
         pages = []
         for i, page in enumerate(self.pages):
@@ -2239,11 +2250,34 @@ def _ShQuote(path):
     import pipes
     return pipes.quote(path)
 
+class CBookError(RuntimeError):
+    """A PDF book could not be made"""
+
 def ConcatenatePDFFiles(files, target):
-    bindir = '%s/bin' % kBaseDir
-    cmd = "PATH=$PATH:%s gs -dSAFER -dBATCH -dNOPAUSE -q -sDEVICE=pdfwrite -sOutputFile=%s " % (bindir, _ShQuote(target))
-    cmd += ' '.join([_ShQuote(f) for f in files])
-    os.system(cmd)
+    """Join the PDF files into target.  gs writes to a temporary file that
+    replaces target only when it succeeds, so a failure leaves the old
+    target in place (and never a partial one for the web to serve).
+    Raises CBookError if there are no files or gs fails."""
+    if not files:
+        raise CBookError("No PDF files to concatenate into %s" % target)
+    missing = [f for f in files if not os.path.isfile(f)]
+    if missing:
+        raise CBookError("Missing PDF files for %s: %s" % (target, ', '.join(missing)))
+    # gs creates this itself, so it gets the process umask (mkstemp's 0600
+    # would keep apache from reading a book cron made)
+    tmp = '%s.%d.tmp' % (target, os.getpid())
+    try:
+        bindir = '%s/bin' % kBaseDir
+        cmd = "PATH=$PATH:%s gs -dSAFER -dBATCH -dNOPAUSE -q -sDEVICE=pdfwrite -sOutputFile=%s " % (bindir, _ShQuote(tmp))
+        cmd += ' '.join([_ShQuote(f) for f in files])
+        status = os.system(cmd)
+        if status != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+            raise CBookError("gs failed (status %s) making %s" % (status, target))
+        os.rename(tmp, target)
+        tmp = None
+    finally:
+        if tmp is not None and os.path.exists(tmp):
+            os.unlink(tmp)
     
 def GetWatchFiles(book):
     """Get the dependencies for the given book, so we can decided whether

@@ -50,6 +50,9 @@ class CFlipBook(utils.CBook):
                 tuneset = utils.CTuneSet(page_tunes, title, self.contact, '')
                 self.pages.append(tuneset)
 
+    def GeneratePDF(self, generate=False):
+        return utils.CBook.GeneratePDF(self, type_in_header=True, generate=generate)
+
 class CFlipBookByTime(utils.CBook):
 
     def __init__(self, metadata_only=False):
@@ -93,6 +96,9 @@ class CFlipBookByTime(utils.CBook):
                 title = '%s - Set Flip Book - %s - %s' % tuple(title)
                 tuneset = utils.CTuneSet(page_tunes, title, self.contact, '')
                 self.pages.append(tuneset)
+
+    def GeneratePDF(self, generate=False):
+        return utils.CBook.GeneratePDF(self, type_in_header=False, generate=generate)
 
 if __name__ == '__main__':
     

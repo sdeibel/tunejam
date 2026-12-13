@@ -646,16 +646,10 @@ def index_key():
         title += ' (by {})'.format(obj.author)
       title += ' - ' + obj.Type()
       title_html = _index_title_html(obj, title)
-      key_str = obj.GetKeyString()
-      if '/' in obj.key:
-        key_str = 'Multiple Keys'
+      key_str = _index_key_label(obj)
       keys[key_str].add((title, tuple([str(t) for t in title_html])))
 
-  def key_sort(k):
-    if k == 'Multiple Keys':
-      return 'zzz'
-    return k.replace('Minor', '1').replace('Major', '2').replace('Modal', '3')
-  for key in sorted(keys, key=key_sort):
+  for key in sorted(keys, key=_index_key_sort):
     parts.append(CH(Esc(key), 2, hclass='index-section'))
     group_items = []
     for title, title_html in sorted(keys[key]):
@@ -738,6 +732,23 @@ def index_author():
 
   parts.append(CBreak(2))
   return PageWrapper(parts, 'index', eye_candy_image='index-author')
+
+kNoKeyLabel = 'Key Not Given'
+
+def _index_key_label(obj):
+  """The heading a tune is listed under on the by-key index pages.  A
+  tune whose .spec has no K: line has key None."""
+  key = obj.key or ''
+  if '/' in key:
+    return 'Multiple Keys'
+  return obj.GetKeyString() or kNoKeyLabel
+
+def _index_key_sort(k):
+  if k == kNoKeyLabel:
+    return 'zzzz'
+  if k == 'Multiple Keys':
+    return 'zzz'
+  return k.replace('Minor', '1').replace('Major', '2').replace('Modal', '3')
 
 def _index_title_html(obj, title):
   title_html = []
@@ -823,15 +834,9 @@ def index_sheet(stype='title'):
       if obj.author and obj.author.lower() not in ('traditional', 'unknown'):
         title += ' (by {})'.format(obj.author)
       title += ' - ' + obj.Type()
-      key_str = obj.GetKeyString()
-      if '/' in obj.key:
-        key_str = 'Multiple Keys'
+      key_str = _index_key_label(obj)
       keys[key_str].append((title, _sheet_title_html(obj, title)))
-    def key_sort(k):
-      if k == 'Multiple Keys':
-        return 'zzz'
-      return k.replace('Minor', '1').replace('Major', '2').replace('Modal', '3')
-    for i, key in enumerate(sorted(keys, key=key_sort)):
+    for i, key in enumerate(sorted(keys, key=_index_key_sort)):
       if i > 0:
         parts.append(CBreak())
       parts.append(CH(Esc(key), 3))
@@ -1763,7 +1768,8 @@ def rebuild_books():
   if not editor:
     return redirect('/authorize' + kAdminRoute, code=303)
 
-  thread = threading.Thread(target=crontask.regenerate_books)
+  # log=False: under CGI, stdout is the response
+  thread = threading.Thread(target=crontask.regenerate_books, kwargs={'log': False})
   thread.daemon = True
   thread.start()
 
@@ -10187,16 +10193,19 @@ def sheet_all():
   pdf_file = book.GeneratePDF(include_index=len(tunes) > 1)
   return send_file(pdf_file, mimetype='application/pdf')
 
-def get_all_books():
+def get_all_books(metadata_only=True):
+  """The printable books, with None between groups.  metadata_only books
+  have titles and names but no pages, for listing: only full ones
+  (metadata_only=False) can make their PDF or tell whether it is stale."""
   import allbook
   import flipbook
   retval = [
-    allbook.CAllBook(metadata_only=True),
-    allbook.CAllBookBySection(metadata_only=True),
-    allbook.CAllBookByTime(metadata_only=True),
+    allbook.CAllBook(metadata_only=metadata_only),
+    allbook.CAllBookBySection(metadata_only=metadata_only),
+    allbook.CAllBookByTime(metadata_only=metadata_only),
     None,
-    flipbook.CFlipBook(metadata_only=True),
-    flipbook.CFlipBookByTime(metadata_only=True),
+    flipbook.CFlipBook(metadata_only=metadata_only),
+    flipbook.CFlipBookByTime(metadata_only=metadata_only),
     None,
   ]
   custom_books = []
@@ -10205,7 +10214,7 @@ def get_all_books():
     if not fn.endswith('.book'):
       continue
     book = fn[:-len('.book')]
-    custom_books.append(utils.CBook(book, metadata_only=True))
+    custom_books.append(utils.CBook(book, metadata_only=metadata_only))
     
   def sort_custom(o1, o2):
     return cmp(o1.subtitle, o2.subtitle)
@@ -10213,6 +10222,15 @@ def get_all_books():
   retval.extend(custom_books)
 
   return retval
+
+def generate_book_pdf(book, generate=False):
+  """Make (or reuse) the cached PDF of a book, with the options /print
+  uses for it, so cron and the web make the same file.  The built-in
+  books' GeneratePDF overrides set their own options."""
+  if type(book) is utils.CBook:
+    return book.GeneratePDF(include_index=not book.name.startswith('draft'),
+                            generate=generate)
+  return book.GeneratePDF(generate=generate)
   
 @app.route('/print')
 @app.route('/print/<format>')
@@ -10257,37 +10275,37 @@ def doprint(format=None, bookname=None):
   elif format == 'all-by-section':
     import allbook
     book = allbook.CAllBookBySection()
-    pdf = book.GeneratePDF()
+    pdf = generate_book_pdf(book)
     return send_file(pdf, mimetype='application/pdf')
   
   elif format == 'all-by-time':
     import allbook
     book = allbook.CAllBookByTime()
-    pdf = book.GeneratePDF()
+    pdf = generate_book_pdf(book)
     return send_file(pdf, mimetype='application/pdf')
   
   elif format == 'all':
     import allbook
     book = allbook.CAllBook()
-    pdf = book.GeneratePDF()
+    pdf = generate_book_pdf(book)
     return send_file(pdf, mimetype='application/pdf')
   
   elif format == 'book':
     import setsheets
     book = utils.CBook(bookname)
-    pdf = book.GeneratePDF(include_index=not bookname.startswith('draft'))
+    pdf = generate_book_pdf(book)
     return send_file(pdf, mimetype='application/pdf')
   
   elif format == 'flip':
     import flipbook
     book = flipbook.CFlipBook()
-    pdf = book.GeneratePDF(type_in_header=True, include_index=True)
+    pdf = generate_book_pdf(book)
     return send_file(pdf, mimetype='application/pdf')
   
   elif format == 'flip-by-time':
     import flipbook
     book = flipbook.CFlipBookByTime()
-    pdf = book.GeneratePDF(type_in_header=False, include_index=True)
+    pdf = generate_book_pdf(book)
     return send_file(pdf, mimetype='application/pdf')
   
   elif format == 'event':
@@ -18021,7 +18039,7 @@ if __name__ == '__main__':
     # Get a list of all the files to watch to trigger restart (so the
     # PDF books get rebuilt)
     watch_files = set()
-    for book in get_all_books():
+    for book in get_all_books(metadata_only=False):
       if book is None:
         continue
       watch_files.update(utils.GetWatchFiles(book))

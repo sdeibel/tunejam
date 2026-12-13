@@ -112,7 +112,7 @@ Platform binaries and source tarballs are in `src/platform/`.
 
 ## Key Patterns
 
-- **Caching**: PDF generation results are cached in `website/cache/`. `kUseCache` flag in `utils.py` controls this. Cache staleness is checked against source file modification times.
+- **Caching**: PDF generation results are cached in `website/cache/`. `kUseCache` flag in `utils.py` controls this. Cache staleness is checked against source file modification times. Books made with `metadata_only=True` (the `/print` listing) have no pages, so they can't make a PDF or tell whether it is stale: `crontask.py` uses `get_all_books(metadata_only=False)`, and both it and `/print` go through `tunejam.generate_book_pdf` so they cache the same file. `GeneratePDF` and `ConcatenatePDFFiles` raise `utils.CBookError` rather than caching a blank or partial book.
 - **Platform paths**: Code branches on `sys.platform == 'darwin'` for macOS dev vs Linux production (font paths, Python paths, host binding).
 - **HTML generation**: All HTML is built programmatically via `html.py` classes — there are no template files.
 - **Constants prefix**: Module-level constants use `k` prefix (e.g., `kDatabaseDir`, `kFontSize`, `kSections`).

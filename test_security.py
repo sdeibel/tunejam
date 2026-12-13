@@ -916,6 +916,41 @@ class CPathTests(CWebTestBase):
     self.assertLess(cmd.index('-format_whitelist'), cmd.index('-i'))
 
 
+class CIndexPageTests(CWebTestBase):
+
+  def test_tune_without_key_is_listed_on_key_indexes(self):
+    # A .spec with no K: line leaves CTune.key None
+    self._Tune(name='keyed', title='Keyed Reel')
+    self._Tune(name='twokeys', title='Two Key Reel', key='D/G')
+    with open(os.path.join(utils.kDatabaseDir, 'keyless.spec'), 'w') as f:
+      f.write('T:Keyless Reel\nC:reel\nL:1/8\nM:4/4\n--\n|ABcd|\n--\n| D | G |\n')
+    # /index/sheet lists only tunes with full sheet music
+    sheet_dir = os.path.join(self.fTmp, 'tunes')
+    os.mkdir(sheet_dir)
+    self.fPatch.Set(utils, 'kSheetMusicDir', sheet_dir)
+    for name in ('keyed', 'twokeys', 'keyless'):
+      with open(os.path.join(sheet_dir, name + '.abc'), 'w') as f:
+        f.write('X:1\nT:x\nK:D\n|ABcd|\n')
+    utils.InvalidateTuneIndex()
+    self.assertIsNone(self._ReadKey('keyless'))
+    for path in ('/index/key', '/index/sheet/key'):
+      resp = self.fClient.get(path)
+      self.assertEqual(resp.status_code, 200, path)
+      body = resp.data
+      self.assertIn('Keyless Reel', body, path)
+      self.assertIn(tunejam.kNoKeyLabel, body, path)
+      self.assertIn('Multiple Keys', body, path)
+      self.assertIn('D Major', body, path)
+      # Key-less tunes are listed last, after Multiple Keys
+      self.assertLess(body.index('D Major'), body.index('Multiple Keys'), path)
+      self.assertLess(body.index('Multiple Keys'), body.index(tunejam.kNoKeyLabel), path)
+
+  def _ReadKey(self, name):
+    obj = utils.CTune(name)
+    obj.ReadDatabase()
+    return obj.key
+
+
 class CRedirectTests(CWebTestBase):
 
   def test_safe_local_path(self):
@@ -963,18 +998,74 @@ class CGhostscriptTests(unittest.TestCase):
     for call in calls:
       self.assertTrue(call.startswith('gs -dSAFER'), call)
 
-  def test_concatenate_quotes_file_names(self):
+  def setUp(self):
+    self.fTmp = tempfile.mkdtemp(prefix='tunejam-gs-')
+
+  def tearDown(self):
+    shutil.rmtree(self.fTmp)
+
+  def _Concatenate(self, files, target, status=0):
+    """ConcatenatePDFFiles with a stand-in gs that writes its output file
+    (unless status says it failed); returns the commands it ran"""
+    tmp_out = '%s.%d.tmp' % (target, os.getpid())
     seen = []
+    def fake_system(cmd):
+      seen.append(cmd)
+      if status == 0:
+        with open(tmp_out, 'w') as f:
+          f.write('%PDF-joined')
+      return status
     saved = os.system
-    os.system = lambda cmd: seen.append(cmd) or 0
+    os.system = fake_system
     try:
-      utils.ConcatenatePDFFiles(['/tmp/a b.pdf', "/tmp/x'; touch y; '.pdf"], '/tmp/out & z.pdf')
+      utils.ConcatenatePDFFiles(files, target)
     finally:
       os.system = saved
+    return seen
+
+  def _Make(self, name, text='%PDF-page'):
+    fn = os.path.join(self.fTmp, name)
+    with open(fn, 'w') as f:
+      f.write(text)
+    return fn
+
+  def test_concatenate_quotes_file_names(self):
+    files = [self._Make('a b.pdf'), self._Make("x'; touch y; '.pdf")]
+    target = os.path.join(self.fTmp, 'out & z.pdf')
+    seen = self._Concatenate(files, target)
     self.assertEqual(len(seen), 1)
-    self.assertIn("'/tmp/a b.pdf'", seen[0])
-    self.assertIn("'/tmp/out & z.pdf'", seen[0])
+    self.assertIn("'%s'" % files[0], seen[0])
     self.assertIn('-dSAFER', seen[0])
+    self.assertIn("'%s.%d.tmp'" % (target, os.getpid()), seen[0])
+    with open(target) as f:
+      self.assertEqual(f.read(), '%PDF-joined')
+
+  def test_concatenate_refuses_no_files(self):
+    # gs with no input makes a blank page, once cached as every book
+    target = os.path.join(self.fTmp, 'book.pdf')
+    self.assertRaises(utils.CBookError, self._Concatenate, [], target)
+    self.assertFalse(os.path.exists(target))
+
+  def test_concatenate_failure_keeps_old_target(self):
+    files = [self._Make('a.pdf')]
+    target = self._Make('book.pdf', 'old book')
+    self.assertRaises(utils.CBookError, self._Concatenate, files, target, status=256)
+    with open(target) as f:
+      self.assertEqual(f.read(), 'old book')
+    self.assertEqual(os.listdir(self.fTmp).count('book.pdf.%d.tmp' % os.getpid()), 0)
+    self.assertRaises(utils.CBookError, self._Concatenate,
+                      files + [os.path.join(self.fTmp, 'missing.pdf')], target)
+
+  def test_metadata_only_book_makes_no_pdf(self):
+    import flipbook
+    saved = utils.kCacheLoc
+    utils.kCacheLoc = self.fTmp
+    try:
+      book = flipbook.CFlipBook(metadata_only=True)
+      self.assertRaises(utils.CBookError, book.GeneratePDF, generate=True)
+    finally:
+      utils.kCacheLoc = saved
+    self.assertFalse(os.path.exists(os.path.join(self.fTmp, 'book', 'flip.pdf')))
 
 
 class CRateLimitAndCGITests(CWebTestBase):

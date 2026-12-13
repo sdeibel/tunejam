@@ -55,8 +55,8 @@ def regenerate_books(force=False, log=True):
       return None
 
     try:
-      pid = int(text[len('lock-'):].strip())
-    except:
+      pid = int(txt[len('lock-'):].strip())
+    except ValueError:
       return None
 
     try:
@@ -65,7 +65,9 @@ def regenerate_books(force=False, log=True):
     except OSError, exc:
       return None
 
-  all_books = tunejam.get_all_books()
+  # Full books: metadata-only ones have no pages, so they can neither
+  # tell whether their PDF is stale nor make it (that gave blank PDFs)
+  all_books = tunejam.get_all_books(metadata_only=False)
 
   # Write all lock files first
   for book in all_books:
@@ -90,10 +92,14 @@ def regenerate_books(force=False, log=True):
 
     # Regenerate the book
     target, up_to_date = book._GetCacheFile('.pdf')
-    if not up_to_date:
+    if force or not up_to_date:
       if log:
         print("Regenerating book %s" % target)
-      book.GeneratePDF(generate=True)
+      try:
+        tunejam.generate_book_pdf(book, generate=True)
+      except utils.CBookError as e:
+        # Keep the old PDF and go on to the other books
+        sys.stderr.write("Could not regenerate book %s: %s\n" % (book.name, e))
     else:
       if log:
         print("Book %s was up to date" % target)
