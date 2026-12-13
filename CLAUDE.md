@@ -30,6 +30,8 @@ On macOS the automatic notification digest (the `_check_digest` before_request h
 ```
 Does `git pull` then calls `website/fixperms.py` to fix permissions on data directories that apache needs to write to. Uses sudo when run as a regular user (interactive deploy); runs directly when already root (cron). **When adding new data directories** to the application, update the `DATA_DIRS` array in `website/fixperms.py` (the single source of truth).
 
+**Data file modes**: nothing under the data directories is readable by other local users (profiles hold email addresses, `tokens/` login tokens, `config/` the SMTP password). `fixperms.py` sets directories to maint:apache 2770 and files to maint:apache 660, and secrets apache only reads (`PRIVATE_FILES`: `config/secret_key`, `ai_config.json`) to 640. The owner is maint (the owner of `data/`), so `data-commit.sh` can read what apache or root created without maint being in group apache. `tunejam.cgi` and `crontask.py` set umask 007 so new files start out that way. Never chmod data files to 664/775 in new code; add a secret apache shouldn't write to `PRIVATE_FILES`.
+
 **Regenerate cached PDF books**:
 ```
 python website/crontask.py          # regenerate stale books

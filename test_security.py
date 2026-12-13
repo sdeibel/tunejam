@@ -867,5 +867,54 @@ class CRateLimitAndCGITests(CWebTestBase):
     self.assertNotIn('cgitb.enable', source)
 
 
+class CDataFileModeTests(unittest.TestCase):
+  """Data files are for maint and group apache only, never other users.
+  The commands only run on Linux; this checks what fixperms would run."""
+
+  def setUp(self):
+    import fixperms
+    self.fFix = fixperms
+    self.fPatch = CPatcher()
+    self.fPatch.Set(fixperms, '_Owner', lambda path: 'maint')
+
+  def tearDown(self):
+    self.fPatch.RestoreAll()
+
+  def test_fixperms_gives_others_no_access(self):
+    cmds = '\n'.join(self.fFix.commands())
+    self.assertNotIn('664', cmds)
+    self.assertNotIn('775', cmds)
+    self.assertIn('chmod 2770 ', cmds)
+    self.assertIn('chmod 660 ', cmds)
+    self.assertIn('-perm /o=rwx', cmds)
+    self.assertIn('chown maint:apache ', cmds)
+    for d in self.fFix.DATA_DATA_DIRS:
+      self.assertIn(os.path.join(self.fFix.DATA_DIR, d), cmds)
+
+  def test_fixperms_keeps_secrets_640(self):
+    self.assertIn(os.path.join(self.fFix.DATA_DIR, 'config', 'secret_key'),
+                  self.fFix.PRIVATE_FILES)
+    tmp = tempfile.mkdtemp(prefix='tunejam-perms-')
+    try:
+      secret = os.path.join(tmp, 'config', 'secret_key')
+      os.mkdir(os.path.dirname(secret))
+      open(secret, 'w').close()
+      self.fPatch.Set(self.fFix, 'DATA_DIR', tmp)
+      self.fPatch.Set(self.fFix, 'DATA_DATA_DIRS', ['config'])
+      self.fPatch.Set(self.fFix, 'PRIVATE_FILES', [secret])
+      cmds = self.fFix.commands()
+      find = [c for c in cmds if c.startswith('find ') and 'config' in c]
+      self.assertEqual(len(find), 1)
+      self.assertIn('! -name secret_key', find[0])
+      self.assertIn('chown maint:apache %s && chmod 640 %s' % (secret, secret), cmds)
+    finally:
+      shutil.rmtree(tmp)
+
+  def test_writers_use_umask_007(self):
+    for name in ('tunejam.cgi', 'crontask.py'):
+      with open(os.path.join(_src_dir, 'website', name)) as f:
+        self.assertIn('os.umask(0o007)', f.read(), name)
+
+
 if __name__ == '__main__':
   unittest.main()

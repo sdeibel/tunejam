@@ -23,6 +23,11 @@ import sys, os
 # Suppress setuptools UserWarning about .python-eggs on every CGI invocation
 os.environ['PYTHON_EGG_CACHE'] = '/tmp/.python-eggs'
 
+# Data files the site creates (profiles, tokens, events, config, logs) are
+# for apache's group only, never other local users: see website/fixperms.py,
+# which keeps them that way.  Before importing utils, which makes dirs.
+os.umask(0o007)
+
 fp = os.path.abspath(__file__)
 src_dir = os.path.dirname(os.path.dirname(fp))
 sys.path.append(src_dir)

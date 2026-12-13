@@ -10,6 +10,11 @@
 import os
 import sys
 import time
+
+# No access for others to the data files and books this creates, as for
+# the CGI (see website/fixperms.py, which also runs at the end)
+os.umask(0o007)
+
 sys.path.append('/home/maint/music/src')
 
 import tunejam
