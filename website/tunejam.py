@@ -136,10 +136,14 @@ def _check_digest():
     except:
       pass
     if sys.platform == 'darwin':
-      try:
-        _SendNotificationDigest()
-      except:
-        pass
+      # Dev copy: don't mail real admins a digest of dev data on whatever
+      # request happens to come first.  Opt in with TUNEJAM_DEV_DIGEST=1;
+      # the admin page's "Send now" button still sends explicitly.
+      if os.environ.get('TUNEJAM_DEV_DIGEST') == '1':
+        try:
+          _SendNotificationDigest()
+        except Exception as e:
+          sys.stderr.write('Notification digest failed: %s\n' % e)
     else:
       # Fire-and-forget: run crontask --digest-only in a detached subprocess
       try:

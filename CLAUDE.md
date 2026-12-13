@@ -20,6 +20,8 @@ This is a Python 2.7 project. Always use the virtualenv Python, never the system
 ```
 Runs Flask on `0.0.0.0:60080` with debug/reload enabled.
 
+On macOS the automatic notification digest (the `_check_digest` before_request hook) does not send unless `TUNEJAM_DEV_DIGEST=1` is set, so dev and test-client runs don't mail real admins. Other email paths (login links, the admin "Send now" button) still send real mail from dev: stub `_SendEmail` in tests.
+
 **Production**: Apache CGI via `website/tunejam.cgi` — uses the production virtualenv Python.
 
 **Deploying to production** (run as `maint` on server, from `src/`):
