@@ -4,10 +4,16 @@
 # Sourced by deploy.sh and data-pull.sh so a data pull that drops these
 # from the git tree does not wipe stamp files and logs on disk.
 #
-# Keep this list aligned with the runtime entries in data/.gitignore.
-# config/email.conf is tracked in the data repo and is not listed here.
+# Keep this list aligned with the runtime and secret entries in
+# data/.gitignore.  config/email.conf and ai_config.json are tracked in
+# the private data repo; they're listed too, so a pull that ever removes
+# them from the tree (say, a commit that stops tracking them) can't
+# delete the server's only working copy.
 
 DATA_PRESERVE_FILES="
+config/secret_key
+config/email.conf
+ai_config.json
 config/notifications.log
 config/digest-last-check.txt
 config/notifications-last-read.txt
