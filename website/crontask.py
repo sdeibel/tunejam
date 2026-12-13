@@ -2,7 +2,10 @@
 
 # Crontasks for the CGI production version of the website
 #
-# Designed to run hourly via /etc/cron.hourly/musicsite.sh.
+# Designed to run hourly via /etc/cron.hourly/musicsite.sh, as maint
+# (runuser -u maint), never as root: it imports tunejam.py and the rest of
+# the site's code.  That script runs website/fixperms.py as root before and
+# after it, so maint owns what apache created.
 # Book regeneration is throttled to once per day (use --force to bypass).
 # Notification digest is throttled to every 12 hours (inside
 # _SendNotificationDigest itself).
@@ -12,7 +15,7 @@ import sys
 import time
 
 # No access for others to the data files and books this creates, as for
-# the CGI (see website/fixperms.py, which also runs at the end)
+# the CGI (see website/fixperms.py)
 os.umask(0o007)
 
 sys.path.append('/home/maint/music/src')
@@ -135,6 +138,3 @@ if __name__ == '__main__':
     import traceback
     print("Notification digest failed: %s" % e)
     traceback.print_exc()
-
-  import fixperms
-  fixperms.fix()

@@ -1010,47 +1010,149 @@ class CRateLimitAndCGITests(CWebTestBase):
 
 
 class CDataFileModeTests(unittest.TestCase):
-  """Data files are for maint and group apache only, never other users.
-  The commands only run on Linux; this checks what fixperms would run."""
+  """Data files are for maint and group apache only, never other users;
+  apache can't write the code; and fixperms, which runs as root, never
+  follows a link apache could plant.  Runs fixperms on a temporary tree,
+  as the current user with the user's own group standing in for apache."""
 
   def setUp(self):
     import fixperms
     self.fFix = fixperms
     self.fPatch = CPatcher()
-    self.fPatch.Set(fixperms, '_Owner', lambda path: 'maint')
+    self.fTmp = os.path.realpath(tempfile.mkdtemp(prefix='tunejam-perms-'))
+    src = os.path.join(self.fTmp, 'src')
+    data = os.path.join(self.fTmp, 'data')
+    website = os.path.join(src, 'website')
+    os.makedirs(website)
+    os.mkdir(data, 0o777)
+    self.fPatch.Set(fixperms, 'SRC_DIR', src)
+    self.fPatch.Set(fixperms, 'DATA_DIR', data)
+    self.fPatch.Set(fixperms, 'WEBSITE_DIR', website)
+    self.fPatch.Set(fixperms, 'SRC_DATA_DIRS', ['website/cache',
+                                                'website/cache/book'])
+    self.fPatch.Set(fixperms, 'DATA_DATA_DIRS', ['events', 'events/archive',
+                                                 'config'])
+    self.fPatch.Set(fixperms, 'PRIVATE_FILES', [
+      os.path.join(data, 'config', 'secret_key'),
+      os.path.join(data, 'ai_config.json')])
+    self.fPatch.Set(fixperms, '_GroupId', os.getgid)
+    self.fOutside = os.path.join(self.fTmp, 'outside')
+    os.mkdir(self.fOutside)
+    self.fTarget = self._Write(os.path.join(self.fOutside, 'shadow'), 0o604)
 
   def tearDown(self):
     self.fPatch.RestoreAll()
+    shutil.rmtree(self.fTmp)
+
+  def _Write(self, path, mode):
+    with open(path, 'w') as f:
+      f.write('x')
+    os.chmod(path, mode)
+    return path
+
+  def _Mode(self, path):
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+  def _Quiet(self, func, *args):
+    """Call func without the problems it reports reaching stderr."""
+    saved = sys.stderr
+    sys.stderr = open(os.devnull, 'w')
+    try:
+      return func(*args)
+    finally:
+      sys.stderr.close()
+      sys.stderr = saved
+
+  def _Run(self, dry_run=False):
+    fixer = self.fFix.CFixer(dry_run=dry_run, quiet=True)
+    self._Quiet(fixer.Run)
+    return fixer
 
   def test_fixperms_gives_others_no_access(self):
-    cmds = '\n'.join(self.fFix.commands())
-    self.assertNotIn('664', cmds)
-    self.assertNotIn('775', cmds)
-    self.assertIn('chmod 2770 ', cmds)
-    self.assertIn('chmod 660 ', cmds)
-    self.assertIn('-perm /o=rwx', cmds)
-    self.assertIn('chown maint:apache ', cmds)
-    for d in self.fFix.DATA_DATA_DIRS:
-      self.assertIn(os.path.join(self.fFix.DATA_DIR, d), cmds)
+    data = self.fFix.DATA_DIR
+    self._Run()     # creates the directories
+    profile = self._Write(os.path.join(data, 'events', 'e.evt'), 0o664)
+    secret = self._Write(os.path.join(data, 'config', 'secret_key'), 0o666)
+    ai = self._Write(os.path.join(data, 'ai_config.json'), 0o666)
+    other = self._Write(os.path.join(data, '.gitignore'), 0o644)
+    os.chmod(os.path.join(data, 'events'), 0o775)
+    self._Run()
+    for rel in ('events', 'events/archive', 'config'):
+      self.assertEqual(self._Mode(os.path.join(data, rel)) & 0o777, 0o770, rel)
+    self.assertEqual(self._Mode(data), 0o750)
+    self.assertEqual(self._Mode(profile), 0o660)
+    self.assertEqual(self._Mode(secret), 0o640)
+    self.assertEqual(self._Mode(ai), 0o640)
+    self.assertEqual(self._Mode(other), 0o644)   # data/ top level left alone
+    cache = os.path.join(self.fFix.SRC_DIR, 'website', 'cache', 'book')
+    self.assertEqual(self._Mode(cache) & 0o777, 0o770)
 
-  def test_fixperms_keeps_secrets_640(self):
-    self.assertIn(os.path.join(self.fFix.DATA_DIR, 'config', 'secret_key'),
-                  self.fFix.PRIVATE_FILES)
-    tmp = tempfile.mkdtemp(prefix='tunejam-perms-')
-    try:
-      secret = os.path.join(tmp, 'config', 'secret_key')
-      os.mkdir(os.path.dirname(secret))
-      open(secret, 'w').close()
-      self.fPatch.Set(self.fFix, 'DATA_DIR', tmp)
-      self.fPatch.Set(self.fFix, 'DATA_DATA_DIRS', ['config'])
-      self.fPatch.Set(self.fFix, 'PRIVATE_FILES', [secret])
-      cmds = self.fFix.commands()
-      find = [c for c in cmds if c.startswith('find ') and 'config' in c]
-      self.assertEqual(len(find), 1)
-      self.assertIn('! -name secret_key', find[0])
-      self.assertIn('chown maint:apache %s && chmod 640 %s' % (secret, secret), cmds)
-    finally:
-      shutil.rmtree(tmp)
+  def test_fixperms_dry_run_changes_nothing(self):
+    data = self.fFix.DATA_DIR
+    fixer = self._Run(dry_run=True)
+    self.assertIn('mkdir %s' % os.path.join(data, 'events'), fixer.fChanges)
+    self.assertFalse(os.path.exists(os.path.join(data, 'events')))
+    self.assertEqual(self._Mode(data), 0o777 & ~self._Umask())
+
+  def _Umask(self):
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+  def test_fixperms_never_follows_links(self):
+    data = self.fFix.DATA_DIR
+    self._Run()
+    # A file link and a hard link in a data dir, and a data dir that is a
+    # link to a directory apache shouldn't reach
+    os.symlink(self.fTarget, os.path.join(data, 'config', 'secret_key'))
+    os.symlink(self.fTarget, os.path.join(data, 'config', 'x.profile'))
+    hard = os.path.join(data, 'events', 'hard.evt')
+    os.link(self.fTarget, hard)
+    os.rmdir(os.path.join(data, 'events', 'archive'))
+    os.symlink(self.fOutside, os.path.join(data, 'events', 'archive'))
+    outside_mode = self._Mode(self.fOutside)
+    fixer = self._Run()
+    self.assertEqual(self._Mode(self.fTarget), 0o604)
+    self.assertEqual(self._Mode(self.fOutside), outside_mode)
+    problems = '\n'.join(fixer.fProblems)
+    self.assertIn('symlink %s' % os.path.join(data, 'config', 'x.profile'),
+                  problems)
+    self.assertIn('hard.evt: it has 2 hard links', problems)
+    self.assertIn('%s: a symlink' % os.path.join(data, 'events', 'archive'),
+                  problems)
+
+  def test_fixperms_keeps_apache_out_of_the_code(self):
+    src = self.fFix.SRC_DIR
+    website = self.fFix.WEBSITE_DIR
+    os.chmod(website, 0o2775)
+    py = self._Write(os.path.join(website, 'tunejam.py'), 0o664)
+    pyc = self._Write(os.path.join(website, 'tunejam.pyc'), 0o640)
+    sub = os.path.join(website, 'archive')
+    os.mkdir(sub)
+    os.chmod(sub, 0o2775)
+    os.symlink(self.fTarget, os.path.join(website, 'link.py'))
+    self._Run()
+    self.assertEqual(self._Mode(website), 0o755)
+    self.assertEqual(self._Mode(py), 0o644)
+    self.assertEqual(self._Mode(pyc), 0o644)       # loadable by the CGI
+    self.assertEqual(self._Mode(sub) & 0o777, 0o755)
+    self.assertEqual(self._Mode(self.fTarget), 0o604)
+    self.assertEqual(self._Mode(os.path.join(website, 'cache')) & 0o777, 0o770)
+
+    # Compiled Python someone else owns is removed, in src/ and website/
+    problems = []
+    for path in (pyc, self._Write(os.path.join(src, 'utils.pyc'), 0o644)):
+      fixer = self.fFix.CFixer(quiet=True)
+      self._Quiet(fixer.FixCodeDir, os.path.dirname(path), os.getuid() + 4321)
+      self.assertFalse(os.path.exists(path), path)
+      problems.extend(fixer.fProblems)
+    self.assertTrue(os.path.exists(py))
+    self.assertIn('%s is owned by' % py, '\n'.join(problems))
+
+  def test_cron_runs_site_code_as_maint(self):
+    with open(os.path.join(_src_dir, 'website', 'crontask.py')) as f:
+      source = f.read()
+    self.assertNotIn('fixperms', source.split("if __name__ == '__main__':")[1])
 
   def test_writers_use_umask_007(self):
     for name in ('tunejam.cgi', 'crontask.py'):

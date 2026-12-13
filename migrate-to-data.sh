@@ -112,7 +112,7 @@ echo ""
 
 echo "Fixing permissions..."
 cd "$SRC_DIR"
-"$BASE_DIR/bin/python2.7" website/fixperms.py
+sudo -- "$BASE_DIR/bin/python2.7" -E -s -B website/fixperms.py
 
 echo ""
 

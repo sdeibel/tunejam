@@ -74,11 +74,30 @@ if [ "$(uname)" != "Darwin" ]; then
 fi
 
 # ── Fix permissions ───────────────────────────────────────────
+# As root, which also removes compiled Python apache could have written in
+# src/ or website/.  -E -s -B: no environment, user site-packages or .pyc
+# writes for root's Python.
+
+PYTHON=/home/maint/music/bin/python2.7
+if [ "$TEST_MODE" = true ]; then
+  "$PYTHON" -E -s -B "$SCRIPT_DIR/website/fixperms.py" --test
+else
+  sudo -- "$PYTHON" -E -s -B "$SCRIPT_DIR/website/fixperms.py"
+fi
+echo ""
+
+# ── Compile Python as maint ───────────────────────────────────
+# Apache can't write in src/ or website/, so it can't cache compiled code
+# itself: compile it here, after fixperms removed any .pyc not owned by
+# maint, so each CGI request loads .pyc files instead of compiling.  The
+# ai_*.py scripts are Python 3 (ai_venv) and are not compiled here.
 
 if [ "$TEST_MODE" = true ]; then
-  /home/maint/music/bin/python2.7 website/fixperms.py --test
+  echo "# Would run: $PYTHON -m compileall -q -l . website"
 else
-  /home/maint/music/bin/python2.7 website/fixperms.py
+  "$PYTHON" -m compileall -q -l -x '/ai_[^/]*\.py$' \
+    "$SCRIPT_DIR" "$SCRIPT_DIR/website" \
+    || echo "Warning: compiling Python failed" >&2
 fi
 
 echo ""
