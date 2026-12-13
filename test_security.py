@@ -939,10 +939,25 @@ class CNonASCIIEventTests(CWebTestBase):
     event.ReadEvent()
     return event
 
+  def test_create_redirects_to_new_event(self):
+    # The create POST redirects to the event's own address, so reloading
+    # the page shows the event instead of creating a duplicate
+    self._LogIn('user@example.com')
+    resp = self._Post('/event', data={'title': 'Winter Jam'})
+    self.assertEqual(resp.status_code, 303)
+    sid = utils.ReadEventOrder()['active'][-1]
+    self.assertTrue(resp.headers['Location'].endswith('/event/%s' % sid),
+                    resp.headers['Location'])
+    resp = self.fClient.get('/event/%s' % sid)
+    self.assertEqual(resp.status_code, 200)
+    self.assertIn('Winter Jam', resp.data)
+    self.assertEqual([fn for fn in os.listdir(utils.kEventsLoc) if fn.endswith('.evt')],
+                     [sid + '.evt'])
+
   def test_create_rename_describe_duplicate_with_non_ascii_title(self):
     self._LogIn('user@example.com')
     resp = self._Post('/event', data={'title': self.kTitle})
-    self.assertEqual(resp.status_code, 200)
+    self.assertEqual(resp.status_code, 303)
     sid = utils.ReadEventOrder()['active'][-1]
     self.assertEqual(self._ReadEvent(sid).title, self.kTitle.encode('utf-8'))
 

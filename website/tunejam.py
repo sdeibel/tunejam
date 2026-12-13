@@ -12653,6 +12653,9 @@ def event(sid=None, add=None, delete=None, curr=None, old=None, status=None, sel
     title = request.form['title']
     sid = utils.CreateEvent(title, owner=GetUserEmail())
     LogNotification('event', 'Event created: "%s" by %s' % (title, GetUserEmail() or 'anonymous'))
+    # Show the new event at its own address, so reloading the page
+    # doesn't POST again and create a duplicate
+    return redirect('/event/%s' % sid, code=303)
 
   event = utils.CEvent(sid)
   event.ReadEvent()
