@@ -52,4 +52,10 @@ fi
 
 git add -A
 git commit -m "Auto-commit $(date '+%Y-%m-%d %H:%M')"
-git push 2>/dev/null || echo "data-commit: push failed (will retry next run)"
+# Let git's own message reach stderr (cron mails or logs it) and exit
+# non-zero: a silenced push once hid two months of rejected backups.
+# The commit stays local, and the next run pushes it with the rest.
+if ! git push; then
+  echo "data-commit: push failed; commits stay local until a push succeeds" >&2
+  exit 1
+fi

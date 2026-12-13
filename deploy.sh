@@ -45,7 +45,10 @@ if [ -d "$DATA_DIR/.git" ]; then
   else
     echo "Pulling data repo changes..."
     DATA_BAK="$(data_preserve_backup "$DATA_DIR")"
-    git -C "$DATA_DIR" pull || echo "Warning: data repo pull failed"
+    # Ignore any agent forwarded by push-deploy.sh's `ssh -A`: GitHub
+    # would accept its key first and then refuse the data repo, which
+    # only the server's github-data deploy key may read.
+    SSH_AUTH_SOCK= git -C "$DATA_DIR" pull || echo "Warning: data repo pull failed" >&2
     data_preserve_restore "$DATA_DIR" "$DATA_BAK"
   fi
   echo ""
