@@ -2461,7 +2461,7 @@ def tune(tune):
   obj = utils.CTune(tune)
   try:
     obj.ReadDatabase()
-  except SystemExit:
+  except utils.kDataErrors:
     return redirect('/index', code=303)
   can_edit = CanEditTune(obj)
   can_delete = CanDeleteTune(obj)[0]
@@ -7622,7 +7622,7 @@ def tune_edit(tune):
   obj = utils.CTune(tune)
   try:
     obj.ReadDatabase()
-  except SystemExit:
+  except utils.kDataErrors:
     pass
   if not CanEditTune(obj):
     return redirect('/authorize/tune/%s/edit' % tune, code=303)
@@ -9204,7 +9204,7 @@ def tune_save(tune):
   obj = utils.CTune(tune)
   try:
     obj.ReadDatabase()
-  except SystemExit:
+  except utils.kDataErrors:
     return redirect('/tune/%s' % tune, code=303)
   if not CanEditTune(obj):
     return redirect('/authorize/tune/%s/edit' % tune, code=303)
@@ -9277,7 +9277,7 @@ def tune_delete(tune):
   obj = utils.CTune(tune)
   try:
     obj.ReadDatabase()
-  except SystemExit:
+  except utils.kDataErrors:
     return redirect('/index', code=303)
 
   in_use = utils.TuneInUseBy(tune)
@@ -13156,7 +13156,7 @@ def ajax_notes_toggle_public():
       obj = utils.CTune(target_id)
       try:
         obj.ReadDatabase()
-      except SystemExit:
+      except utils.kDataErrors:
         pass
       can_toggle = CanEditTune(obj)
     elif target_type == 'event':
@@ -13239,7 +13239,7 @@ def ajax_recording_upload():
     obj = utils.CTune(tune_name)
     try:
       obj.ReadDatabase()
-    except SystemExit:
+    except utils.kDataErrors:
       return json.dumps({'ok': False, 'error': 'Tune not found'}), 404, {'Content-Type': 'application/json'}
     if not CanEditTune(obj):
       return json.dumps({'ok': False, 'error': 'Permission denied'}), 403, {'Content-Type': 'application/json'}
@@ -13320,7 +13320,7 @@ def ajax_recording_undo():
     obj = utils.CTune(tune_name)
     try:
       obj.ReadDatabase()
-    except SystemExit:
+    except utils.kDataErrors:
       return json.dumps({'ok': False, 'error': 'Tune not found'}), 404, {'Content-Type': 'application/json'}
     if not CanEditTune(obj):
       return json.dumps({'ok': False, 'error': 'Permission denied'}), 403, {'Content-Type': 'application/json'}
@@ -13360,7 +13360,7 @@ def ajax_chord_save():
   obj = utils.CTune(tune_name)
   try:
     obj.ReadDatabase()
-  except SystemExit:
+  except utils.kDataErrors:
     return json.dumps({'ok': False, 'error': 'tune not found'}), 404
   if not CanEditTune(obj):
     return json.dumps({'ok': False, 'error': 'not authorized'}), 403
@@ -13628,7 +13628,7 @@ def profile_page(uid):
     obj = utils.CTune(tune_name)
     try:
       obj.ReadDatabase()
-    except SystemExit:
+    except utils.kDataErrors:
       continue
     if obj.owner and obj.owner.lower() == profile_email.lower():
       user_tunes.append((obj.title, tune_name))
@@ -13718,7 +13718,7 @@ def profile_page(uid):
           tobj.ReadDatabase()
           target_label = tobj.title
           target_link = '/tune/%s' % target_id
-        except SystemExit:
+        except utils.kDataErrors:
           target_label = target_id
           orphaned = True
       elif target_type == 'event':
@@ -13742,7 +13742,7 @@ def profile_page(uid):
         try:
           tobj.ReadDatabase()
           tune_title = tobj.title
-        except SystemExit:
+        except utils.kDataErrors:
           tune_title = tune_name
         # Find the event containing this set
         if set_spec:
@@ -14091,7 +14091,7 @@ def profile_delete_tune(uid, tune_name):
   obj = utils.CTune(tune_name)
   try:
     obj.ReadDatabase()
-  except SystemExit:
+  except utils.kDataErrors:
     return redirect('/profile/%s' % uid, code=303)
 
   # Check ownership
@@ -14290,7 +14290,7 @@ def ajax_profile_delete_all_content():
     obj = utils.CTune(tune_name)
     try:
       obj.ReadDatabase()
-    except SystemExit:
+    except utils.kDataErrors:
       continue
     if obj.owner and obj.owner.lower() == email:
       _ArchiveTune(tune_name)
@@ -14686,7 +14686,7 @@ def profile_confirm_email(token):
     obj = utils.CTune(tune_name)
     try:
       obj.ReadDatabase()
-    except SystemExit:
+    except utils.kDataErrors:
       continue
     if obj.owner and obj.owner.lower() == old_email.lower():
       obj.owner = new_email
@@ -16099,7 +16099,7 @@ margin-top:0px;
       tune_obj = utils.CTune(tune)
       try:
         tune_obj.ReadDatabase()
-      except SystemExit:
+      except utils.kDataErrors:
         pass
       if CanEditTune(tune_obj):
         import urllib
@@ -16864,7 +16864,7 @@ def CreateTuneHTML(name, pagetype='both', metadata=False, can_edit=False, can_de
   try:
     obj.ReadDatabase()
     title = obj.title
-  except SystemExit:
+  except utils.kDataErrors:
     title = "Unknown Tune"
 
   key_str = obj.GetKeyString()

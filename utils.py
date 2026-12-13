@@ -2262,9 +2262,17 @@ def IsFileNewer(name1, name2):
     return (mod_time1 > mod_time2)
     
 kCGI = False
+
+class CDataError(RuntimeError):
+    """Raised by error() under CGI, where exiting is not an option"""
+
+# What error() raises: SystemExit from the command line or dev server,
+# CDataError under CGI (production).  Web code catches this tuple.
+kDataErrors = (SystemExit, CDataError)
+
 def error(txt):
     if kCGI:
-        raise RuntimeError(txt)
+        raise CDataError(txt)
     else:
         print(txt)
         sys.exit(1)
