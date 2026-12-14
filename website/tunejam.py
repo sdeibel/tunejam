@@ -320,9 +320,10 @@ def _inject_csrf(response):
 # request whose path part holds other characters is a 404 before a view
 # sees it.  <spec> (/sets/...) also carries free-text title= and
 # subtitle= values, so its uses escape it instead; <path:...> parts are
-# checked where used (SafeJoin, SafeLocalPath).
-_kNameArgRe = re.compile(r'^[A-Za-z0-9_.-]+$')
-_kSetArgRe = re.compile(r'^[A-Za-z0-9_.&=+-]+$')
+# checked where used (SafeJoin, SafeLocalPath).  Both are used with
+# fullmatch(): '$' with match() would also accept a final '\n'.
+_kNameArgRe = re.compile(r'[A-Za-z0-9_.-]+')
+_kSetArgRe = re.compile(r'[A-Za-z0-9_.&=+-]+')
 _kNameArgs = ('sid', 'tune', 'tune_name', 'event_name', 'undelete', 'uid',
               'share_id', 'bookname', 'format', 'media', 'stype', 'type',
               'status', 'selector', 'cache_type', 'job_id', 'token')
@@ -333,9 +334,9 @@ def _check_route_names():
   args = request.view_args or {}
   for name, value in args.items():
     if name in _kNameArgs:
-      ok = bool(_kNameArgRe.match(value))
+      ok = bool(_kNameArgRe.fullmatch(value))
     elif name in _kSetArgs:
-      ok = bool(_kSetArgRe.match(value))
+      ok = bool(_kSetArgRe.fullmatch(value))
     else:
       # spec (free text: title=...) and <path:...> parts are checked or
       # escaped where they are used
@@ -15730,7 +15731,7 @@ def Logout():
   for key in ('email', 'permission_level', 'login_time'):
     session.pop(key, None)
 
-kTokenRe = re.compile(r'^[0-9a-f]{64}$')
+kTokenRe = re.compile(r'[0-9a-f]{64}')    # with fullmatch(), not match()
 
 def GenerateToken(email, target, login_type):
   """Create a token file, return the token string.
@@ -15752,7 +15753,7 @@ def ValidateToken(token):
   Refuses a malformed token name, and a file that isn't exactly the four
   lines GenerateToken writes (one written before line breaks were refused
   could hold forged lines)."""
-  if not kTokenRe.match(token or ''):
+  if not kTokenRe.fullmatch(token or ''):
     return None
   path = os.path.join(kTokenDir, token + '.token')
   if not os.path.exists(path):

@@ -152,6 +152,17 @@ class CTokenInjectionTests(CSecurityTestBase):
     for token in ('../x', 'abc', 'g' * 64, ''):
       self.assertEqual(tunejam.ValidateToken(token), None)
 
+  def test_validate_token_refuses_trailing_newline(self):
+    # '$' with match() would accept a final '\n', reaching a file whose
+    # name holds one
+    import time
+    token = 'ab' * 32 + '\n'
+    path = os.path.join(tunejam.kTokenDir, token + '.token')
+    with open(path, 'w') as f:
+      f.write('user@example.com\n/events\n%s\nadmin\n' % utils.FloatText(time.time()))
+    self.assertEqual(tunejam.ValidateToken(token), None)
+    self.assertTrue(os.path.exists(path))
+
   def test_auth_send_drops_injected_target(self):
     # A target that isn't a plain site path is replaced by /events
     # (SafeLocalPath) before it reaches the token file
@@ -874,8 +885,16 @@ class CPathTests(CWebTestBase):
   def test_is_safe_name(self):
     for good in ('cambridge-jig', 'st_patricks_day', 'tj-t5-7', 'A1'):
       self.assertTrue(utils.IsSafeName(good), good)
-    for bad in ('', '..', '../x', 'a/b', 'a.b', 'a b', "a'b", None, 'x' * 101):
+    for bad in ('', '..', '../x', 'a/b', 'a.b', 'a b', "a'b", None, 'x' * 101,
+                'abc\n', '\nabc', 'a\nb', 'abc\r'):
       self.assertFalse(utils.IsSafeName(bad), repr(bad))
+
+  def test_route_names_refuse_trailing_newline(self):
+    # _check_route_names: '$' with match() would accept a final '\n'
+    self._Event('jam', owner='user@example.com')
+    self.assertEqual(self.fClient.get('/event/jam').status_code, 200)
+    for url in ('/tune/abc%0A', '/event/jam%0A', '/sheet/view/abc%0A'):
+      self.assertEqual(self.fClient.get(url).status_code, 404, url)
 
   def test_create_event_name_stays_in_events_dir(self):
     for title in ('/ etc / passwd', '../../ x',

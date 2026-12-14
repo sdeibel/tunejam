@@ -2598,12 +2598,13 @@ def NormalizeNewlines(value):
 
 # Names of tunes (db/<name>.spec, recordings/<name>.mp3) and events
 # (events/<name>.evt): letters, digits, '_' and '-' only, so a name taken
-# from a request can never reach another directory.
-_kSafeNameRe = _re.compile(r'^[A-Za-z0-9_-]{1,100}$')
+# from a request can never reach another directory.  Always used with
+# fullmatch(): '$' with match() would also accept a final '\n'.
+_kSafeNameRe = _re.compile(r'[A-Za-z0-9_-]{1,100}')
 
 def IsSafeName(name):
     """True if name is a valid tune or event file name (see _kSafeNameRe)."""
-    return isinstance(name, str) and bool(_kSafeNameRe.match(name))
+    return isinstance(name, str) and bool(_kSafeNameRe.fullmatch(name))
 
 _gWarnedUnsafe = set()
 
