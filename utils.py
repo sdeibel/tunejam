@@ -1956,10 +1956,26 @@ class CEvent:
                 line = line.encode('utf-8')
             encoded.append(line)
 
-        f = open(fn, 'w')
-        f.write('\n'.join(encoded))
-        f.close()
-        
+        # Write a temp file and rename it over the event, so an error
+        # partway through (a full disk, say) leaves the old file whole and
+        # a reader never sees a half-written one.  The name holds the pid
+        # so two processes writing the same event don't share a temp file,
+        # and doesn't end in .evt so ReadEvents never lists it.  The temp
+        # file gets the process umask (007 under the CGI and cron), like
+        # a newly created event; fixperms.py sets owner and group hourly.
+        tmp = '%s.%d.tmp' % (fn, os.getpid())
+        try:
+            f = open(tmp, 'w')
+            try:
+                f.write('\n'.join(encoded))
+            finally:
+                f.close()
+            os.rename(tmp, fn)
+            tmp = None
+        finally:
+            if tmp is not None and os.path.exists(tmp):
+                os.unlink(tmp)
+
     def TouchLastActive(self):
         self.last_active = time.time()
         self.WriteEvent()

@@ -31,8 +31,10 @@ for secret in config/secret_key; do
 done
 
 # Server runtime state that changes on every use and is of no value in
-# the data repo (website/tunejam.py's CheckActionRate counts)
-for state in config/rate-limits.json config/rate-limits.json.lock 'config/rate-limits.json.*.tmp'; do
+# the data repo (website/tunejam.py's CheckActionRate counts), and the
+# temp file utils.CEvent.WriteEvent renames over an event, which a
+# process killed mid-write would leave behind
+for state in config/rate-limits.json config/rate-limits.json.lock 'config/rate-limits.json.*.tmp' 'events/*.evt.*.tmp'; do
   if ! git check-ignore -q "$state"; then
     mkdir -p .git/info
     echo "$state" >> .git/info/exclude

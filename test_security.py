@@ -237,6 +237,45 @@ class CEventAndSpecInjectionTests(CSecurityTestBase):
     self.assertEqual(back.owner, 'owner@example.com')
     self.assertEqual(back.description, 'line one\nline two')
 
+  def test_write_event_failure_keeps_old_file(self):
+    event = utils.CEvent('evt')
+    event.title = 'Old Jam'
+    event.owner = 'owner@example.com'
+    event.WriteEvent()
+
+    class CFailingFile(object):
+      """Writes part of the data, then fails like a full disk."""
+      def __init__(self, path, mode):
+        self.fFile = open(path, mode)
+      def write(self, data):
+        self.fFile.write(data[:5])
+        raise IOError(28, 'No space left on device')
+      def close(self):
+        self.fFile.close()
+
+    event.title = 'New Jam'
+    utils.open = CFailingFile
+    try:
+      self.assertRaises(IOError, event.WriteEvent)
+    finally:
+      del utils.open
+    back = utils.CEvent('evt')
+    back.ReadEvent()
+    self.assertEqual(back.title, 'Old Jam')
+    self.assertEqual(back.owner, 'owner@example.com')
+    self.assertEqual(os.listdir(utils.kEventsLoc), ['evt.evt'])
+
+  def test_write_event_replaces_file_and_leaves_no_temp(self):
+    event = utils.CEvent('evt')
+    event.title = 'Jam'
+    event.WriteEvent()
+    event.title = 'Jam Two'
+    event.WriteEvent()
+    back = utils.CEvent('evt')
+    back.ReadEvent()
+    self.assertEqual(back.title, 'Jam Two')
+    self.assertEqual(os.listdir(utils.kEventsLoc), ['evt.evt'])
+
   def test_event_rename_route_refuses_injection(self):
     event = utils.CEvent('evt')
     event.title = 'Jam'
