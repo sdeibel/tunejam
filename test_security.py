@@ -1403,6 +1403,62 @@ class CQuietBookRegenerationTests(CWebTestBase):
     ])
 
 
+class CReportlabMarkupTests(CWebTestBase):
+  """reportlab parses Paragraph text as markup and evaluates a color
+  attribute as Python (CVE-2019-17626, CVE-2023-33733), so tune titles,
+  book titles (headers) and contacts (footers) must reach it escaped."""
+
+  kPayload = ('<span color="__import__(\'utils\').__dict__.__setitem__'
+              '(\'_gMarkupEvaled\', 1) or \'red\'">x</span> & <b>y</b>')
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    utils.__dict__.pop('_gMarkupEvaled', None)
+    self.fTitle = 'Evil Reel ' + self.kPayload
+    self._Tune(name='evilreel', title=self.fTitle)
+    with open(os.path.join(utils.kDatabaseDir, 'evilbook.book'), 'w') as f:
+      f.write('Book %s\nSub\n\nContact %s\n--\nevilreel\n'
+              % (self.kPayload, self.kPayload))
+    # Record the plain text of every Paragraph made
+    import reportlab.platypus
+    self.fTexts = []
+    texts = self.fTexts
+    real = reportlab.platypus.Paragraph
+    class CRecordingParagraph(real):
+      def __init__(self, text, *args, **kw):
+        real.__init__(self, text, *args, **kw)
+        texts.append(self.getPlainText())
+    self.fPatch.Set(reportlab.platypus, 'Paragraph', CRecordingParagraph)
+
+  def tearDown(self):
+    utils.__dict__.pop('_gMarkupEvaled', None)
+    CWebTestBase.tearDown(self)
+
+  def test_para_text(self):
+    self.assertEqual(utils.ParaText('a <b> & c'), 'a &lt;b&gt; &amp; c')
+    self.assertEqual(utils.ParaText(u'R\xe9el <i>'), u'R\xe9el &lt;i&gt;')
+
+  def test_tune_set_card_renders_markup_literally(self):
+    tuneset = utils.CTuneSet(['evilreel'], 'Header ' + self.kPayload,
+                             'Footer ' + self.kPayload)
+    fn = tuneset.MakeCardPDF(page_num=1, show_type=True)
+    self.assertTrue(os.path.getsize(fn) > 0)
+    self.assertFalse('_gMarkupEvaled' in utils.__dict__, 'reportlab evaluated the markup')
+    self.assertIn(self.fTitle + ' - Reel - D Major', self.fTexts)
+    self.assertIn('Header ' + self.kPayload, self.fTexts)
+    self.assertIn('Footer ' + self.kPayload, self.fTexts)
+
+  def test_book_index_renders_markup_literally(self):
+    book = utils.CBook('evilbook')
+    book.GeneratePDFIndex()
+    self.assertFalse('_gMarkupEvaled' in utils.__dict__, 'reportlab evaluated the markup')
+    self.assertIn(self.fTitle + ' - Reel - D Major - Page 1', self.fTexts)
+    self.assertTrue(any(t.startswith('Book ' + self.kPayload) for t in self.fTexts),
+                    self.fTexts)
+    self.assertTrue(any(t.startswith('Contact ' + self.kPayload) for t in self.fTexts),
+                    self.fTexts)
+
+
 class CRebuildBooksTests(CWebTestBase):
   """The admin page's Rebuild All Books button runs the rebuild in its own
   process (a thread dies with the CGI process), and a lock file left by a

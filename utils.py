@@ -1252,9 +1252,9 @@ class CTuneSet:
 
             fulltitle = tune.title + ' - ' + tune.Type() + ' - ' + tune._FullKey()
             if len(fulltitle) < 55:
-                title = Paragraph(fulltitle, style["Heading1"])
+                title = Paragraph(ParaText(fulltitle), style["Heading1"])
             else:
-                title = Paragraph(fulltitle, style["Heading2"])
+                title = Paragraph(ParaText(fulltitle), style["Heading2"])
             ttable = Table([[title]], colWidths=[7.0*inch], rowHeights=[0.5*inch])
             ttable.setStyle(TableStyle([
                 ('ALIGN',(0, 0),(0, 0),'LEFT'), 
@@ -1322,7 +1322,7 @@ class CTuneSet:
             else:
                 pageno = 'Page %i' % page_num
             pageno_width = kFont.stringWidth(pageno, header_footer_font_size)
-            pageno = Paragraph(pageno, style['HeaderFooter'])
+            pageno = Paragraph(ParaText(pageno), style['HeaderFooter'])
             ptable = Table([[pageno]], colWidths=[pageno_width], rowHeights=[0.25*inch])
             ptable.setStyle(TableStyle([
                 ('ALIGN', (0, 0),(0, 0),'RIGHT'), 
@@ -1341,13 +1341,13 @@ class CTuneSet:
             
         # Add header/footer
         if self.header:
-            header = Paragraph(self.header, style['HeaderFooter'])
+            header = Paragraph(ParaText(self.header), style['HeaderFooter'])
             f = Frame(1.0*inch, 10.5*inch, 7.0*inch, 0.25*inch, leftPadding=0.1*inch,
                       bottomPadding=0, rightPadding=0, topPadding=0, showBoundary=0)
             f.add(header, pdf)
 
         if self.footer:
-            footer = Paragraph(self.footer, style['HeaderFooter'])
+            footer = Paragraph(ParaText(self.footer), style['HeaderFooter'])
             f = Frame(1.0*inch, 0.25*inch, 7.0*inch, 0.25*inch, leftPadding=0.1*inch,
                       bottomPadding=0, rightPadding=0, topPadding=0, showBoundary=0)
             f.add(footer, pdf)
@@ -1716,7 +1716,7 @@ class CBook:
                 p = 'Pages ' + ', '.join([str(i) for i in pnums])
             else:
                 p = 'Page ' + str(pnums[0])
-            title = Paragraph(fulltitle + ' - %s' % p, style["Index"])
+            title = Paragraph(ParaText(fulltitle + ' - %s' % p), style["Index"])
             cur_page.append(title)
             if len(cur_page) >= 37:
                 cur_page = []
@@ -1743,7 +1743,7 @@ class CBook:
             # Add page number
             pageno = 'Index %i' % (i + 1,)
             pageno_width = kFont.stringWidth(pageno, header_footer_font_size)
-            pageno = Paragraph(pageno, style['HeaderFooter'])
+            pageno = Paragraph(ParaText(pageno), style['HeaderFooter'])
             ptable = Table([[pageno]], colWidths=[pageno_width], rowHeights=[0.25*inch])
             ptable.setStyle(TableStyle([
                 ('ALIGN', (0, 0),(0, 0),'RIGHT'), 
@@ -1762,13 +1762,13 @@ class CBook:
     
             # Add header/footer
             if self.pages[0].header:
-                header = Paragraph(self.pages[0].header, style['HeaderFooter'])
+                header = Paragraph(ParaText(self.pages[0].header), style['HeaderFooter'])
                 f = Frame(1.0*inch, 10.5*inch, 7.0*inch, 0.25*inch, leftPadding=0.1*inch,
                           bottomPadding=0, rightPadding=0, topPadding=0, showBoundary=0)
                 f.add(header, pdf)
     
             if self.pages[0].footer:
-                footer = Paragraph(self.pages[0].footer, style['HeaderFooter'])
+                footer = Paragraph(ParaText(self.pages[0].footer), style['HeaderFooter'])
                 f = Frame(1.0*inch, 0.25*inch, 7.0*inch, 0.25*inch, leftPadding=0.1*inch,
                           bottomPadding=0, rightPadding=0, topPadding=0, showBoundary=0)
                 f.add(footer, pdf)
@@ -2521,6 +2521,16 @@ def CheckSingleLine(value, what='value'):
     if HasLineBreak(value):
         raise CLineBreakError(what)
     return value
+
+def ParaText(value):
+    """Return value escaped (& < >) for use as reportlab Paragraph text,
+    which is parsed as markup.  Unescaped, a tune title, header, footer or
+    set name could carry a tag whose color attribute reportlab evaluates
+    as Python (CVE-2019-17626 before 3.5.31, CVE-2023-33733 up to 3.6.13;
+    no reportlab for Python 2.7 fixes the latter).  Pass every string
+    that isn't the code's own markup through this before Paragraph()."""
+    from xml.sax.saxutils import escape
+    return escape(value)
 
 def NormalizeNewlines(value):
     """Return value with \\r\\n and lone \\r turned into \\n, for multi-line
