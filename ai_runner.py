@@ -23,6 +23,43 @@ AI_VENV = os.path.join(os.path.dirname(SRC_DIR), 'ai_venv')
 PYTHON = os.path.join(AI_VENV, 'bin', 'python3')
 CACHE_DIR = os.path.join(DATA_DIR, 'ai_cache')
 
+# The Claude model used for structure analysis, here and in ai_prototype.py and
+# ai_batch_test.py.  A retired model id fails every request with a 404.
+CLAUDE_MODEL = 'claude-sonnet-5-5'
+# Room for the model's (adaptive) thinking as well as the JSON reply.
+CLAUDE_MAX_TOKENS = 16000
+
+
+def claude_request(prompt):
+  """Keyword arguments for client.messages.create() for one prompt.
+
+  Opts into server-side refusal fallback (on a policy decline the API reruns
+  the request on a fallback model it picks).  Sent as extra_headers and
+  extra_body so it works with anthropic SDK releases that predate the
+  parameter."""
+  return {
+    'model': CLAUDE_MODEL,
+    'max_tokens': CLAUDE_MAX_TOKENS,
+    'messages': [{'role': 'user', 'content': prompt}],
+    'extra_headers': {'anthropic-beta': 'server-side-fallback-2026-07-01'},
+    'extra_body': {'fallbacks': 'default'},
+  }
+
+
+def claude_reply_text(msg):
+  """The text of a Claude reply, or raise ValueError if it has none usable.
+
+  The reply's content can start with thinking (or fallback) blocks, so
+  this joins only its text blocks."""
+  if msg.stop_reason == 'refusal':
+    raise ValueError('Claude declined the request')
+  if msg.stop_reason == 'max_tokens':
+    raise ValueError('Claude reply cut off at max_tokens')
+  text = ''.join(b.text for b in msg.content if b.type == 'text')
+  if not text.strip():
+    raise ValueError('Claude reply had no text (stop_reason %s)' % msg.stop_reason)
+  return text
+
 
 def error_exit(msg):
   """Output error JSON and exit."""
@@ -257,12 +294,11 @@ Return ONLY valid JSON:
 }""" % (tune_name, combined)
 
   client = anthropic.Anthropic(api_key=api_key)
-  msg = client.messages.create(
-    model="claude-sonnet-4-20250514",
-    max_tokens=3000,
-    messages=[{"role": "user", "content": prompt}],
-  )
-  text = msg.content[0].text
+  msg = client.messages.create(**claude_request(prompt))
+  try:
+    text = claude_reply_text(msg)
+  except ValueError as e:
+    return {'error': str(e)}
   if '```json' in text:
     text = text.split('```json')[1].split('```')[0]
   elif '```' in text:
