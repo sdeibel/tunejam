@@ -10265,17 +10265,118 @@ def generate_book_pdf(book, generate=False, force=False):
   """Make (or reuse) the cached PDF of a book, with the options /print
   uses for it, so cron and the web make the same file.  The built-in
   books' GeneratePDF overrides set their own options.  generate remakes
-  a stale PDF; force remakes it even if up to date."""
+  a stale PDF; force remakes it even if up to date.  Never called from a
+  request, which could wait minutes: /print starts a detached build
+  (crontask.start_book_build) instead."""
   if type(book) is utils.CBook:
     return book.GeneratePDF(include_index=not book.name.startswith('draft'),
                             generate=generate, force=force)
   return book.GeneratePDF(generate=generate, force=force)
+
+# How long /print shows a failed detached build (utils.BookFailedFile)
+# before trying it again
+kBookBuildRetrySeconds = 10 * 60
+
+def book_for_url(url):
+  """The full book /print/<url> serves ('all', 'flip', 'book/<name>',
+  'event/<name>', ...), or None when there is no such book or event"""
+  import allbook
+  import flipbook
+  builtin = {
+    'all': allbook.CAllBook,
+    'all-by-section': allbook.CAllBookBySection,
+    'all-by-time': allbook.CAllBookByTime,
+    'flip': flipbook.CFlipBook,
+    'flip-by-time': flipbook.CFlipBookByTime,
+  }
+  if url in builtin:
+    return builtin[url]()
+  kind, _, name = url.partition('/')
+  # CBook treats a name ending in .book as a path, and fails on a
+  # missing book with a 500; ReadEvent leaves an unknown event blank
+  if not utils.IsSafeName(name):
+    return None
+  if kind == 'book':
+    if not os.path.isfile(os.path.join(utils.kDatabaseDir, name + '.book')):
+      return None
+    return utils.CBook(name)
+  if kind == 'event':
+    import sessbook
+    if not os.path.isfile(os.path.join(utils.kEventsLoc, name + '.evt')):
+      return None
+    event = utils.CEvent(name)
+    event.ReadEvent()
+    book = sessbook.CEventBook(event)
+    book.event = event
+    return book
+  return None
+
+def book_needs_build(book):
+  """Whether the book's PDF must be built before /print can serve it: it
+  has none, or (an event book, which only /print builds) it is stale.  A
+  stale PDF of the other books is served at once, as the hourly cron
+  remakes it."""
+  target = utils.BookPDFFile(book.name)
+  if not os.path.exists(target):
+    return True
+  if not book.url.startswith('event/'):
+    return False
+  # The book's own staleness checks don't see an edited title or date
+  evt_file = os.path.join(utils.kEventsLoc, book.url[len('event/'):] + '.evt')
+  return bool(utils.IsFileNewer(evt_file, target)) or not book._GetCacheFile('.pdf')[1]
+
+def _book_build_failed(book_name):
+  """Whether a detached build of the book failed in the last
+  kBookBuildRetrySeconds"""
+  try:
+    when = os.path.getmtime(utils.BookFailedFile(book_name))
+  except OSError:
+    return False
+  return time.time() - when < kBookBuildRetrySeconds
+
+def _book_title(book):
+  return book.subtitle.strip() or book.title.strip() or book.name
+
+def _serve_book(book):
+  """The book's PDF if it can be served now, else a page that waits for
+  it, starting a detached build if none is running.  A book being built
+  (locked) serves the PDF it has, and never gets a second build."""
+  import crontask
+  target = utils.BookPDFFile(book.name)
+  locked = utils.BookLockPid(book.name) is not None
+  if os.path.exists(target) and (locked or not book_needs_build(book)):
+    return send_file(target, mimetype='application/pdf')
+
+  title = Esc(_book_title(book))
+  parts = [CH('Printable Books', 1)]
+  if not book.pages:
+    parts.append(CParagraph('%s has no tunes to print.' % title))
+    return PageWrapper(parts, 'print')
+  if not locked and _book_build_failed(book.name):
+    parts.extend([
+      CParagraph('%s could not be built just now. Please try again later.' % title),
+      CText('Back to the printable books', href='/print'),
+    ])
+    return PageWrapper(parts, 'print')
+
+  # Starting a build on a GET is safe to repeat: the build process takes
+  # the book's lock first and exits if another holds it, and builds only
+  # a book that still needs it
+  if not locked:
+    crontask.start_book_build([book.url])
+  parts.extend([
+    CParagraph('%s is being built, please wait. ' % title),
+    CImage(src='/image/rebuilding.gif'),
+    CParagraph('This page refreshes every few seconds and shows the PDF once it is ready.'),
+    CText('Back to the printable books', href='/print'),
+  ])
+  return PageWrapper(parts, 'print', refresh=5)
   
 @app.route('/print')
 @app.route('/print/<format>')
 @app.route('/print/<format>/<bookname>')
 def doprint(format=None, bookname=None):
-  
+
   refresh = None
   parts = []
   if format is None:
@@ -10283,14 +10384,22 @@ def doprint(format=None, bookname=None):
       CH('Printable Books', 1), 
       CParagraph("The following printable books are available in PDF format:"),
     ])
-    
+
+    to_build = []
     for book in get_all_books():
       if book is None:
         parts.append(CBreak())
         continue
       # Not just the lock file: one left by a rebuild cut off partway
-      # would show the book as rebuilding until the next rebuild
-      if utils.BookLockPid(book.name) is not None:
+      # would show the book as rebuilding until the next rebuild.  A
+      # rebuild locks every book it has still to do when it starts.
+      locked = utils.BookLockPid(book.name) is not None
+      building = locked
+      if not locked and not os.path.exists(utils.BookPDFFile(book.name)) \
+         and not _book_build_failed(book.name):
+        to_build.append(book.url)
+        building = True
+      if building:
         url = None
         title = book.subtitle + ' - temporarily unavailable - rebuilding '
         img = CImage(src='/image/rebuilding.gif')
@@ -10305,6 +10414,10 @@ def doprint(format=None, bookname=None):
         img,
         CBreak(),
       ])
+    if to_build:
+      # Safe to repeat on every refresh, as in _serve_book
+      import crontask
+      crontask.start_book_build(to_build)
 
     parts.extend([
       CBreak(),
@@ -10313,66 +10426,18 @@ def doprint(format=None, bookname=None):
       CDiv(style='clear:both'),
     ])
 
-  elif format == 'all-by-section':
-    import allbook
-    book = allbook.CAllBookBySection()
-    pdf = generate_book_pdf(book)
-    return send_file(pdf, mimetype='application/pdf')
-  
-  elif format == 'all-by-time':
-    import allbook
-    book = allbook.CAllBookByTime()
-    pdf = generate_book_pdf(book)
-    return send_file(pdf, mimetype='application/pdf')
-  
-  elif format == 'all':
-    import allbook
-    book = allbook.CAllBook()
-    pdf = generate_book_pdf(book)
-    return send_file(pdf, mimetype='application/pdf')
-  
-  elif format == 'book':
-    import setsheets
-    # CBook treats a name ending in .book as a path, and fails on a
-    # missing book with a 500 (or exit, outside CGI)
-    if (not utils.IsSafeName(bookname)
-        or not os.path.isfile(os.path.join(utils.kDatabaseDir, bookname+'.book'))):
+  elif format in ('all', 'all-by-section', 'all-by-time', 'flip', 'flip-by-time',
+                  'book', 'event'):
+    if (format in ('book', 'event')) != (bookname is not None):
       abort(404)
-    book = utils.CBook(bookname)
-    pdf = generate_book_pdf(book)
-    return send_file(pdf, mimetype='application/pdf')
-  
-  elif format == 'flip':
-    import flipbook
-    book = flipbook.CFlipBook()
-    pdf = generate_book_pdf(book)
-    return send_file(pdf, mimetype='application/pdf')
-  
-  elif format == 'flip-by-time':
-    import flipbook
-    book = flipbook.CFlipBookByTime()
-    pdf = generate_book_pdf(book)
-    return send_file(pdf, mimetype='application/pdf')
-  
-  elif format == 'event':
-    import sessbook
-    # ReadEvent leaves an unknown event blank, which fails to print
-    if (not utils.IsSafeName(bookname)
-        or not os.path.isfile(os.path.join(utils.kEventsLoc, bookname+'.evt'))):
+    book = book_for_url(format if bookname is None else '%s/%s' % (format, bookname))
+    if book is None:
       abort(404)
-    event = utils.CEvent(bookname)
-    event.ReadEvent()
-    if event.private and not CanViewEvent(event):
+    if format == 'event' and book.event.private and not CanViewEvent(book.event):
       parts.append(CParagraph('This event is private.'))
       return PageWrapper(parts, 'print')
-    book = sessbook.CEventBook(event)
-    target, up_to_date = book._GetCacheFile('.pdf')
-    fn = os.path.join(utils.kEventsLoc, event.name+'.evt')
-    if utils.IsFileNewer(fn, target) and os.path.exists(target):
-      os.unlink(target)
-    pdf = book.GeneratePDF(type_in_header=False, include_index=True, generate=True)
-    return send_file(pdf, mimetype='application/pdf')
-  
+    return _serve_book(book)
+
   else:
     parts.append(CParagraph('Unknown print directive'))
 

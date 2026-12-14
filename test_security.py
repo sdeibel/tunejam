@@ -15,6 +15,7 @@ import sys
 import shutil
 import stat
 import tempfile
+import time
 import unittest
 
 _src_dir = os.path.dirname(os.path.abspath(__file__))
@@ -593,6 +594,16 @@ class CWebTestBase(CSecurityTestBase):
     self.fPatch.Set(utils, 'kCacheLoc', os.path.join(self.fTmp, 'cache'))
     self.fPatch.Set(utils, 'kRecordingsDir', os.path.join(self.fTmp, 'recordings'))
     self.fPatch.Set(utils, 'kRecordingsArchiveDir', os.path.join(self.fTmp, 'recordings', 'archive'))
+    # /print starts a detached build of a book with no PDF, which would
+    # read the real data and write the real cache: record it instead
+    saved_umask = os.umask(0o022)
+    try:
+      import crontask    # sets the process umask on import
+    finally:
+      os.umask(saved_umask)
+    self.fBookBuilds = []
+    self.fRealStartBookBuild = crontask.start_book_build
+    self.fPatch.Set(crontask, 'start_book_build', self.fBookBuilds.append)
 
   def _Event(self, name='evt', title='Jam', owner='user@example.com', private=0):
     event = utils.CEvent(name)
@@ -1658,17 +1669,11 @@ class CPrintUnknownNameTests(CWebTestBase):
   def test_known_book_is_printed(self):
     with open(os.path.join(utils.kDatabaseDir, 'pbook.book'), 'w') as f:
       f.write('Print Book\nSubtitle\nDate\nContact\n--\n# no sets\n')
-    pdf = os.path.join(self.fTmp, 'pbook.pdf')
-    with open(pdf, 'wb') as f:
+    with open(utils.BookPDFFile('pbook'), 'wb') as f:
       f.write(b'%PDF-1.4\n')
-    names = []
-    def generate(book):
-      names.append(book.name)
-      return pdf
-    self.fPatch.Set(tunejam, 'generate_book_pdf', generate)
     resp = self.fClient.get('/print/book/pbook')
     self.assertEqual(resp.status_code, 200)
-    self.assertEqual(names, ['pbook'])
+    self.assertEqual(resp.data, b'%PDF-1.4\n')
 
   def test_unknown_event_is_404(self):
     for path in ('/print/event/nosuchevent', '/print/event/x.evt', '/print/event'):
@@ -2025,6 +2030,10 @@ class CRebuildBooksTests(CWebTestBase):
 
   def test_stale_lock_is_ignored(self):
     self._LogIn('admin@example.com', 'admin')
+    # Books with no PDF show as building too (CPrintWaitsForBookTests)
+    for name in ('all', 'all-by-section', 'all-by-time', 'flip', 'flip-by-time'):
+      with open(utils.BookPDFFile(name), 'wb') as f:
+        f.write(b'%PDF-1.4\n')
     self._Lock('flip', self._DeadPid())
     self.assertNotIn('rebuilding', self.fClient.get('/print').get_data(as_text=True))
     self._Post(tunejam.kAdminRoute + '/rebuild-books')
@@ -2080,6 +2089,182 @@ class CRebuildBooksTests(CWebTestBase):
     self.assertEqual(kw['stdout'].name, os.devnull)
     self.assertEqual(kw['stderr'].name, log_file)
     self.assertTrue(kw['close_fds'])
+    self.assertIs(kw['preexec_fn'], os.setsid)
+
+
+class CPrintWaitsForBookTests(CWebTestBase):
+  """/print never builds a book inside a request: a book with no PDF gets
+  a page that waits for a detached build (fBookBuilds records the starts),
+  a book being rebuilt serves the PDF it has, and the listing shows the
+  rebuilding spinner for both"""
+
+  kOtherUsersPid = 1    # alive, another user's: kill(1, 0) gives EPERM
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    import crontask
+    self.fCrontask = crontask
+    self._Tune(name='goodreel', title='Good Reel')
+    with open(os.path.join(utils.kDatabaseDir, 'xmas.book'), 'w') as f:
+      f.write('Seasonal\nChristmas <Tunes>\n\nhttp://example.com\n--\ngoodreel\n')
+    self.fMade = []
+    self.fPatch.Set(tunejam, 'generate_book_pdf',
+                    lambda book, **kw: self.fMade.append(book.name))
+
+  def _Lock(self, name, pid):
+    with open(utils.BookLockFile(name), 'w') as f:
+      f.write('lock-%d' % pid)
+
+  def _WritePDF(self, name, data=b'%PDF-1.4 cached\n'):
+    with open(utils.BookPDFFile(name), 'wb') as f:
+      f.write(data)
+
+  def _AssertWaitPage(self, resp, title):
+    text = resp.get_data(as_text=True)
+    self.assertEqual(resp.status_code, 200)
+    self.assertIn('%s is being built, please wait.' % title, text)
+    self.assertIn('/image/rebuilding.gif', text)
+    self.assertIn('http-equiv="refresh"', text)
+
+  def test_missing_pdf_gives_wait_page_and_starts_one_build(self):
+    resp = self.fClient.get('/print/book/xmas')
+    self._AssertWaitPage(resp, 'Christmas &lt;Tunes&gt;')
+    self.assertEqual(self.fBookBuilds, [['book/xmas']])
+    self.assertEqual(self.fMade, [])
+
+  def test_every_book_route_waits_instead_of_building(self):
+    self._Event(name='xevt', title='Carols')
+    event = utils.CEvent('xevt')
+    event.ReadEvent()
+    event.sets = ['goodreel']
+    event.WriteEvent()
+    for url in ('all', 'all-by-section', 'all-by-time', 'flip', 'flip-by-time',
+                'book/xmas', 'event/xevt'):
+      del self.fBookBuilds[:]
+      resp = self.fClient.get('/print/' + url)
+      self.assertIn('is being built, please wait.', resp.get_data(as_text=True), url)
+      self.assertEqual(self.fBookBuilds, [[url]], url)
+    self.assertEqual(self.fMade, [])
+
+  def test_locked_book_never_gets_a_second_build(self):
+    # Being rebuilt: the PDF it has, else the wait page, and no build
+    self._Lock('xmas', self.kOtherUsersPid)
+    self._AssertWaitPage(self.fClient.get('/print/book/xmas'), 'Christmas &lt;Tunes&gt;')
+    self._WritePDF('xmas')
+    resp = self.fClient.get('/print/book/xmas')
+    self.assertEqual(resp.data, b'%PDF-1.4 cached\n')
+    self.assertEqual(self.fBookBuilds, [])
+    self.assertEqual(self.fMade, [])
+
+  def test_ready_book_gives_pdf(self):
+    self._WritePDF('xmas')
+    resp = self.fClient.get('/print/book/xmas')
+    self.assertEqual(resp.status_code, 200)
+    self.assertEqual(resp.mimetype, 'application/pdf')
+    self.assertEqual(resp.data, b'%PDF-1.4 cached\n')
+    self.assertEqual(self.fBookBuilds, [])
+
+  def test_stale_event_book_is_rebuilt_not_served(self):
+    # Only /print builds event books, so a stale one waits for its build
+    self._Event(name='xevt', title='Carols')
+    self._WritePDF('event-xevt')
+    old = time.time() - 100
+    os.utime(utils.BookPDFFile('event-xevt'), (old, old))
+    event = utils.CEvent('xevt')
+    event.ReadEvent()
+    event.sets = ['goodreel']
+    event.WriteEvent()
+    self._AssertWaitPage(self.fClient.get('/print/event/xevt'), 'Carols')
+    self.assertEqual(self.fBookBuilds, [['event/xevt']])
+
+  def test_failed_build_is_not_retried_at_once(self):
+    with open(utils.BookFailedFile('xmas'), 'w') as f:
+      f.write('boom\n')
+    text = self.fClient.get('/print/book/xmas').get_data(as_text=True)
+    self.assertIn('could not be built just now', text)
+    self.assertNotIn('http-equiv="refresh"', text)
+    self.assertEqual(self.fBookBuilds, [])
+    old = time.time() - tunejam.kBookBuildRetrySeconds - 10
+    os.utime(utils.BookFailedFile('xmas'), (old, old))
+    self.fClient.get('/print/book/xmas')
+    self.assertEqual(self.fBookBuilds, [['book/xmas']])
+
+  def test_listing_shows_spinner_for_pending_and_missing_books(self):
+    for name in ('all', 'all-by-section', 'all-by-time', 'flip', 'xmas'):
+      self._WritePDF(name)
+    # A running rebuild still has flip to do (its lock); flip-by-time has
+    # no PDF; the others are ready
+    self._Lock('flip', self.kOtherUsersPid)
+    text = self.fClient.get('/print').get_data(as_text=True)
+    self.assertIn('http-equiv="refresh"', text)
+    self.assertEqual(text.count('rebuilding.gif'), 2)
+    self.assertNotIn('href="/print/flip"', text)
+    self.assertNotIn('href="/print/flip-by-time"', text)
+    self.assertIn('href="/print/book/xmas"', text)
+    self.assertIn('Christmas &lt;Tunes&gt;', text)
+    self.assertEqual(self.fBookBuilds, [['flip-by-time']])
+    # All ready: plain links, no refresh, nothing started
+    os.unlink(utils.BookLockFile('flip'))
+    self._WritePDF('flip-by-time')
+    del self.fBookBuilds[:]
+    text = self.fClient.get('/print').get_data(as_text=True)
+    self.assertNotIn('rebuilding.gif', text)
+    self.assertNotIn('http-equiv="refresh"', text)
+    self.assertEqual(self.fBookBuilds, [])
+
+  def test_take_book_lock(self):
+    import subprocess
+    take = self.fCrontask.take_book_lock
+    self.assertTrue(take('xmas'))
+    self.assertEqual(utils.BookLockPid('xmas'), os.getpid())
+    self.assertTrue(take('xmas'))
+    self._Lock('xmas', self.kOtherUsersPid)
+    self.assertFalse(take('xmas'))
+    p = subprocess.Popen(['true'])
+    p.wait()
+    self._Lock('xmas', p.pid)     # left by a dead process
+    self.assertTrue(take('xmas'))
+    self.assertEqual(utils.BookLockPid('xmas'), os.getpid())
+    self.assertEqual([fn for fn in os.listdir(utils.kCacheLoc) if fn.endswith('.tmp')], [])
+
+  def test_build_books_builds_what_it_locks(self):
+    self._Lock('flip', self.kOtherUsersPid)
+    self.fCrontask.build_books(['book/xmas', 'flip'])
+    self.assertEqual(self.fMade, ['xmas'])
+    self.assertIsNone(utils.BookLockPid('xmas'))
+    self.assertEqual(utils.BookLockPid('flip'), self.kOtherUsersPid)
+
+  def test_build_books_failure_is_recorded(self):
+    from io import StringIO
+    err = StringIO()
+    self.fPatch.Set(sys, 'stderr', err)
+    def fail(book, **kw):
+      raise utils.CBookError('gs failed')
+    self.fPatch.Set(tunejam, 'generate_book_pdf', fail)
+    self.fCrontask.build_books(['book/xmas', 'book/nosuch'])
+    self.assertIn('could not build book xmas: gs failed', err.getvalue())
+    self.assertIn('No book at /print/book/nosuch', err.getvalue())
+    with open(utils.BookFailedFile('xmas')) as f:
+      self.assertEqual(f.read(), 'gs failed\n')
+    self.assertIsNone(utils.BookLockPid('xmas'))
+    # A build that works clears it
+    self.fPatch.Set(tunejam, 'generate_book_pdf', lambda book, **kw: None)
+    self.fCrontask.build_books(['book/xmas'])
+    self.assertFalse(os.path.exists(utils.BookFailedFile('xmas')))
+
+  def test_build_process_is_detached(self):
+    import subprocess
+    log_file = os.path.join(utils.kCacheLoc, 'book-builds.log')
+    self.fPatch.Set(self.fCrontask, 'kBookBuildLog', log_file)
+    calls = []
+    self.fPatch.Set(subprocess, 'Popen', lambda argv, **kw: calls.append((argv, kw)))
+    self.fRealStartBookBuild(['book/xmas', 'flip'])
+    (argv, kw), = calls
+    self.assertEqual(argv, [sys.executable, os.path.join(_src_dir, 'website', 'crontask.py'),
+                            '--build-books', '--', 'book/xmas', 'flip'])
+    self.assertEqual(kw['stdout'].name, os.devnull)
+    self.assertEqual(kw['stderr'].name, log_file)
+    self.assertEqual(kw['stderr'].mode, 'a')
     self.assertIs(kw['preexec_fn'], os.setsid)
 
 

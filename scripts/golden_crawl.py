@@ -166,9 +166,14 @@ class CSite(object):
     import tunejam
     # Imported by routes on demand; import now so their paths get repointed
     import allbook, flipbook, sessbook, setsheets, sheetbook
+    saved_umask = os.umask(0o022)
+    try:
+      import crontask    # sets the process umask on import
+    finally:
+      os.umask(saved_umask)
     self.utils = utils
     self.tunejam = tunejam
-    mods = [utils, tunejam, allbook, flipbook, sessbook, setsheets, sheetbook]
+    mods = [utils, tunejam, allbook, flipbook, sessbook, setsheets, sheetbook, crontask]
 
     real_data = utils.kDataDir
     real_cache = utils.kCacheLoc
@@ -181,6 +186,16 @@ class CSite(object):
     os.mkdir(self.fCacheDir)
     _Repoint(mods, real_data, self.fDataDir)
     _Repoint(mods, real_cache, self.fCacheDir)
+
+    # /print builds a book with no PDF in a detached process, which would
+    # not see the paths repointed here: build it in this process instead,
+    # and Crawl fetches the page again once it is built
+    self.fBuilds = 0
+    if hasattr(crontask, 'start_book_build'):
+      def build(urls):
+        self.fBuilds += 1
+        crontask.build_books(urls)
+      crontask.start_book_build = build
 
     self.fMail = []
     tunejam._SendEmail = lambda *a, **k: self.fMail.append(('_SendEmail', a))
@@ -428,7 +443,12 @@ def Crawl(args):
         except Exception:
           pass
         tokens = [site.CSRFToken(client)]
+        builds = site.fBuilds
         resp = client.get(url)
+        if site.fBuilds != builds:
+          # A wait page for a book the request built (see CSite): fetch
+          # what it serves now
+          resp = client.get(url)
         data = resp.data
         tokens.append(site.CSRFToken(client))
         entry = {'status': resp.status_code,

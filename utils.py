@@ -97,6 +97,17 @@ def BookLockFile(book_name):
     of the process rebuilding it (see crontask.regenerate_books)"""
     return os.path.join(kCacheLoc, book_name + '.lock')
 
+def BookFailedFile(book_name):
+    """The file a detached book build (crontask.build_books) writes when it
+    fails, so /print shows the failure for a while instead of starting the
+    same failing build again on every refresh; removed when a build works"""
+    return os.path.join(kCacheLoc, book_name + '.failed')
+
+def BookPDFFile(book_name):
+    """The book's cached PDF (what CBook._GetCacheFile('.pdf') names),
+    without reading the book's tunes to tell whether it is stale"""
+    return os.path.join(kCacheLoc, 'book', book_name + '.pdf')
+
 def BookLockPid(book_name):
     """The pid of the live process rebuilding the book, or None when there
     is no lock file or the process that wrote it is gone (a rebuild cut off
