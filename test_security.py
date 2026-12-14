@@ -1403,6 +1403,89 @@ class CQuietBookRegenerationTests(CWebTestBase):
     ])
 
 
+class CBookStalenessTests(CWebTestBase):
+  """crontask --force (and Rebuild All Books) remakes up-to-date books, and
+  a tune leaving a book makes its PDF stale"""
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    saved_umask = os.umask(0o022)
+    try:
+      import crontask    # sets the process umask on import
+    finally:
+      os.umask(saved_umask)
+    self.fCrontask = crontask
+    self._Tune(name='goodreel', title='Good Reel')
+    self._Tune(name='otherjig', title='Other Jig', klass='jig', meter='6/8',
+               raw_notes='|"D"ABc def|\n')
+    with open(os.path.join(utils.kDatabaseDir, 'testbook.book'), 'w') as f:
+      f.write('Test Book\nTest Sets\n\nhttp://example.com\n--\n'
+              'goodreel otherjig\n')
+
+  def _MarkOld(self, target):
+    """Replace the cached PDF with a marker, dated as up to date"""
+    stat = os.stat(target)
+    with open(target, 'w') as f:
+      f.write('old')
+    os.utime(target, (stat.st_atime, stat.st_mtime))
+
+  def _Read(self, fn):
+    with open(fn) as f:
+      return f.read()
+
+  def test_force_remakes_up_to_date_book(self):
+    book = utils.CBook('testbook')
+    target = book.GeneratePDF(generate=True)
+    self.assertTrue(book._GetCacheFile('.pdf')[1])
+    self._MarkOld(target)
+    self.assertTrue(book._GetCacheFile('.pdf')[1])
+    # generate only remakes a stale book
+    book.GeneratePDF(generate=True)
+    self.assertEqual(self._Read(target), 'old')
+    book.GeneratePDF(generate=True, force=True)
+    self.assertTrue(self._Read(target).startswith('%PDF'))
+
+  def test_forced_cron_run_remakes_up_to_date_books(self):
+    import allbook
+    book = allbook.CAllBook()
+    target = book.GeneratePDF(generate=True)
+    self._MarkOld(target)
+    self.assertTrue(allbook.CAllBook()._GetCacheFile('.pdf')[1])
+    self.fCrontask.regenerate_books(force=True, log=False)
+    self.assertTrue(self._Read(target).startswith('%PDF'))
+
+  def test_tune_leaving_book_makes_it_stale(self):
+    import allbook
+    target = allbook.CAllBook().GeneratePDF(generate=True)
+    self.assertEqual(self._Read(target + '.tunes'), 'goodreel otherjig\n')
+    self.assertTrue(allbook.CAllBook()._GetCacheFile('.pdf')[1])
+    # Made incomplete, as tully_crine was: no longer one of the book's
+    # tunes, so its newer .spec alone wouldn't show the PDF is stale
+    self._Tune(name='otherjig', title='Other Jig', klass='incomplete', meter='6/8',
+               raw_notes='|"D"ABc def|\n')
+    book = allbook.CAllBook()
+    self.assertEqual(book.AllTunes(), ['goodreel'])
+    self.assertFalse(book._GetCacheFile('.pdf')[1])
+    book.GeneratePDF(generate=True)
+    self.assertEqual(self._Read(target + '.tunes'), 'goodreel\n')
+    self.assertTrue(allbook.CAllBook()._GetCacheFile('.pdf')[1])
+
+  def test_deleted_tune_makes_book_stale(self):
+    import flipbook
+    flipbook.CFlipBook().GeneratePDF(generate=True)
+    self.assertTrue(flipbook.CFlipBook()._GetCacheFile('.pdf')[1])
+    os.remove(os.path.join(utils.kDatabaseDir, 'otherjig.spec'))
+    utils.InvalidateTuneIndex()
+    self.assertFalse(flipbook.CFlipBook()._GetCacheFile('.pdf')[1])
+
+  def test_pdf_without_tune_list_is_stale(self):
+    # As every PDF made before the list was kept: rebuilt once
+    book = utils.CBook('testbook')
+    target = book.GeneratePDF(generate=True)
+    os.remove(target + '.tunes')
+    self.assertFalse(book._GetCacheFile('.pdf')[1])
+
+
 class CReportlabMarkupTests(CWebTestBase):
   """reportlab parses Paragraph text as markup and evaluates a color
   attribute as Python (CVE-2019-17626, CVE-2023-33733), so tune titles,

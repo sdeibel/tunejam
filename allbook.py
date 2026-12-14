@@ -55,8 +55,9 @@ class CAllBookBySection(utils.CBook):
                 tuneset = utils.CTuneSet(page_tunes, title, self.contact, '')
                 self.pages.append(tuneset)
                 
-    def GeneratePDF(self, generate=False):
-        return utils.CBook.GeneratePDF(self, type_in_header=True, generate=generate)
+    def GeneratePDF(self, generate=False, force=False):
+        return utils.CBook.GeneratePDF(self, type_in_header=True, generate=generate,
+                                       force=force)
         
 class CAllBookByTime(utils.CBook):
 
@@ -106,8 +107,9 @@ class CAllBookByTime(utils.CBook):
                 tuneset = utils.CTuneSet(page_tunes, title, self.contact, '')
                 self.pages.append(tuneset)
                 
-    def GeneratePDF(self, generate=False):
-        return utils.CBook.GeneratePDF(self, type_in_header=False, generate=generate)
+    def GeneratePDF(self, generate=False, force=False):
+        return utils.CBook.GeneratePDF(self, type_in_header=False, generate=generate,
+                                       force=force)
         
 class CAllBook(utils.CBook):
 

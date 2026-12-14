@@ -86,7 +86,7 @@ def regenerate_books(force=False, log=True):
           if log:
             print("Regenerating book %s" % target)
           try:
-            tunejam.generate_book_pdf(book, generate=True)
+            tunejam.generate_book_pdf(book, generate=True, force=force)
           except utils.CBookError as e:
             # Keep the old PDF and go on to the other books
             sys.stderr.write("Could not regenerate book %s: %s\n" % (book.name, e))

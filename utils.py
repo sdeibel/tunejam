@@ -1621,11 +1621,15 @@ class CBook:
             
         return pages
             
-    def GeneratePDF(self, type_in_header=False, include_index=True, generate=False):
-            
+    def GeneratePDF(self, type_in_header=False, include_index=True, generate=False,
+                    force=False):
+        """Return the book's cached PDF, making it first if there is none,
+        or (with generate) if it is stale, or (with force) always"""
+
         target, up_to_date = self._GetCacheFile('.pdf')
-        if (not generate and os.path.exists(target)) or up_to_date:
-            return target
+        if not force:
+            if (not generate and os.path.exists(target)) or up_to_date:
+                return target
 
         # A book made with metadata_only=True has no pages: gs would turn
         # the empty list into a blank one-page PDF and cache it
@@ -1639,9 +1643,31 @@ class CBook:
 
         if include_index:
             pages.extend(self.GeneratePDFIndex())
-        
+
         ConcatenatePDFFiles(pages, target)
+        # Only once the PDF is made: without the list it counts as stale
+        WriteFileAtomic(self._ContentsFile(target), self._Contents())
         return target
+
+    def _ContentsFile(self, target):
+        """The file beside a cached PDF listing the tunes it was made from"""
+        return target + '.tunes'
+
+    def _Contents(self):
+        """The book's tunes, one line per page, as a byte string.  Mtimes
+        can't show a tune that has left the book (deleted, made incomplete,
+        lost its chords), so the PDF is stale when this differs from the
+        list saved with it."""
+        lines = []
+        for page in self.pages:
+            names = []
+            for tune in page.tunes:
+                name = tune.name
+                if isinstance(name, unicode):
+                    name = name.encode('utf-8')
+                names.append(name)
+            lines.append(' '.join(names))
+        return '\n'.join(lines) + '\n'
     
     def GeneratePDFIndex(self):
         
@@ -1790,7 +1816,18 @@ class CBook:
             return fn, False
         if not kUseCache:
             return fn, False
-                        
+
+        # The PDF's tune list (see _Contents); missing for PDFs made before
+        # it was kept, which are rebuilt once
+        if book_type == '.pdf':
+            contents_file = self._ContentsFile(fn)
+            if not os.path.exists(contents_file):
+                return fn, False
+            with open(contents_file, 'rb') as f:
+                saved = f.read()
+            if saved != self._Contents():
+                return fn, False
+
         book_file = os.path.join(kDatabaseDir, self.name+'.book')
         if os.path.isfile(book_file) and IsFileNewer(book_file, fn):
             return fn, False

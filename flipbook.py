@@ -50,8 +50,9 @@ class CFlipBook(utils.CBook):
                 tuneset = utils.CTuneSet(page_tunes, title, self.contact, '')
                 self.pages.append(tuneset)
 
-    def GeneratePDF(self, generate=False):
-        return utils.CBook.GeneratePDF(self, type_in_header=True, generate=generate)
+    def GeneratePDF(self, generate=False, force=False):
+        return utils.CBook.GeneratePDF(self, type_in_header=True, generate=generate,
+                                       force=force)
 
 class CFlipBookByTime(utils.CBook):
 
@@ -97,8 +98,9 @@ class CFlipBookByTime(utils.CBook):
                 tuneset = utils.CTuneSet(page_tunes, title, self.contact, '')
                 self.pages.append(tuneset)
 
-    def GeneratePDF(self, generate=False):
-        return utils.CBook.GeneratePDF(self, type_in_header=False, generate=generate)
+    def GeneratePDF(self, generate=False, force=False):
+        return utils.CBook.GeneratePDF(self, type_in_header=False, generate=generate,
+                                       force=force)
 
 if __name__ == '__main__':
     

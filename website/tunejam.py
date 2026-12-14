@@ -10258,14 +10258,15 @@ def get_all_books(metadata_only=True):
 
   return retval
 
-def generate_book_pdf(book, generate=False):
+def generate_book_pdf(book, generate=False, force=False):
   """Make (or reuse) the cached PDF of a book, with the options /print
   uses for it, so cron and the web make the same file.  The built-in
-  books' GeneratePDF overrides set their own options."""
+  books' GeneratePDF overrides set their own options.  generate remakes
+  a stale PDF; force remakes it even if up to date."""
   if type(book) is utils.CBook:
     return book.GeneratePDF(include_index=not book.name.startswith('draft'),
-                            generate=generate)
-  return book.GeneratePDF(generate=generate)
+                            generate=generate, force=force)
+  return book.GeneratePDF(generate=generate, force=force)
   
 @app.route('/print')
 @app.route('/print/<format>')
