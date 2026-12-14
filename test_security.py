@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(_src_dir, 'website'))
 
 import utils
 import tunejam
+import mailer
 
 kOldHardcodedKey = 'TunejamIsAtHubbardHallEachTuesday'
 
@@ -1225,44 +1226,29 @@ class CNonASCIIMixTests(CWebTestBase):
   def _RealSendEmail(self):
     return [v for o, n, v in self.fPatch.fSaved if o is tunejam and n == '_SendEmail'][0]
 
-  def test_send_email_on_linux_script_reads_back_the_text(self):
-    # The Linux send script is Python 3 source holding the repr() of
-    # subject and body, which must read back as the same text
-    scripts = []
-    class CProc(object):
-      returncode = 0
-      def communicate(self):
-        return b'', b''
-    def fake_popen(args, **kw):
-      scripts.append(args[-1])
-      return CProc()
-    import ast
+  def test_send_email_job_reads_back_the_text(self):
+    # Off macOS a mail with a job id is written to a job file for the
+    # detached helper, which must read back as the same text
     import subprocess
-    self.fPatch.Set(subprocess, 'Popen', fake_popen)
+    self.fPatch.Set(subprocess, 'Popen', lambda argv, **kw: None)
     self.fPatch.Set(tunejam.sys, 'platform', 'linux')
     self.fPatch.Set(tunejam, 'ReadEmailConfig', lambda: {
       'host': 'smtp.example.com', 'username': 'site@example.com', 'password': 'pw'})
-    self._RealSendEmail()('admin@example.com', 'Digest: ' + self.kText, 'Tune "%s"' % self.kText)
-    self.assertEqual(len(scripts), 1)
-    literals = [node.value for node in ast.walk(ast.parse(scripts[0]))
-                if isinstance(node, ast.Constant) and isinstance(node.value, str)]
-    self.assertIn('Digest: ' + self.kText, literals)
-    self.assertIn('Tune "%s"' % self.kText, literals)
+    self._RealSendEmail()('admin@example.com', 'Digest: ' + self.kText,
+                          'Tune "%s"' % self.kText, job_id='a' * 32)
+    with open(os.path.join(tunejam.kEmailJobsDir, 'a' * 32 + '.job'), encoding='utf-8') as f:
+      job = json.load(f)
+    self.assertEqual(job, {'recipients': ['admin@example.com'],
+                           'subject': 'Digest: ' + self.kText,
+                           'body': 'Tune "%s"' % self.kText})
 
   def test_send_email_on_macos_encodes_utf8(self):
     sent = []
-    class CSMTP(object):
-      def __init__(self, host, port):
-        pass
-      def starttls(self):
-        pass
-      def login(self, user, password):
-        pass
+    class CSMTP(CFakeSMTP):
+      fLog = []
       def sendmail(self, from_addr, to_addrs, text):
         sent.append(text)
-      def quit(self):
-        pass
-    self.fPatch.Set(tunejam.smtplib, 'SMTP', CSMTP)
+    self.fPatch.Set(mailer.smtplib, 'SMTP', CSMTP)
     self.fPatch.Set(tunejam.sys, 'platform', 'darwin')
     self.fPatch.Set(tunejam, 'ReadEmailConfig', lambda: {
       'host': 'smtp.example.com', 'username': 'site@example.com', 'password': 'pw'})
@@ -1274,6 +1260,164 @@ class CNonASCIIMixTests(CWebTestBase):
     self.assertEqual(msg.get_payload(decode=True), (self.kText + ' body').encode('utf-8'))
     subject = email.header.decode_header(msg['Subject'])[0]
     self.assertEqual(subject[0].decode(subject[1]), 'Publish: ' + self.kText)
+
+
+class CFakeSMTP(object):
+  """Stands in for smtplib.SMTP: records each call in fLog (a class
+  attribute, set per test) and sends nothing."""
+  fLog = None
+
+  def __init__(self, host, port, timeout=None):
+    self.fLog.append(('connect', host, port))
+
+  def starttls(self, context=None):
+    self.fLog.append(('starttls', context))
+
+  def login(self, user, password):
+    self.fLog.append(('login', user, password))
+
+  def sendmail(self, from_addr, to_addrs, text):
+    self.fLog.append(('sendmail', from_addr, to_addrs, text))
+
+  def quit(self):
+    self.fLog.append(('quit',))
+
+  def close(self):
+    self.fLog.append(('close',))
+
+
+class CMailerTests(CSecurityTestBase):
+  """Site mail is sent from the site's own process, or by mailer.py run
+  as a detached helper on a job file; the SMTP password never goes on a
+  command line, where ps shows it to every local user."""
+
+  kConfig = {'host': 'smtp.example.com', 'port': '587',
+             'username': 'site@example.com', 'password': 'secret-pw'}
+
+  def setUp(self):
+    CSecurityTestBase.setUp(self)
+    self.fSMTPLog = []
+    self.fPatch.Set(CFakeSMTP, 'fLog', self.fSMTPLog)
+    self.fPatch.Set(mailer.smtplib, 'SMTP', CFakeSMTP)
+    self.fPatch.Set(tunejam.sys, 'platform', 'linux')
+    with open(tunejam.kEmailConf, 'w') as f:
+      for key, value in sorted(self.kConfig.items()):
+        f.write('%s=%s\n' % (key, value))
+    import subprocess
+    self.fRealPopen = subprocess.Popen
+    self.fPopenCalls = []
+    self.fPatch.Set(subprocess, 'Popen', lambda argv, **kw: self.fPopenCalls.append((argv, kw)))
+
+  def _Real(self, name):
+    return [v for o, n, v in self.fPatch.fSaved if o is tunejam and n == name][0]
+
+  def _Sent(self):
+    return [entry for entry in self.fSMTPLog if entry[0] == 'sendmail']
+
+  def test_send_without_job_sends_in_process(self):
+    self._Real('_SendEmail')('to@example.com', 'Subject', 'Body')
+    self.assertEqual(self.fPopenCalls, [])
+    self.assertEqual(self.fSMTPLog[0], ('connect', 'smtp.example.com', 587))
+    self.assertEqual(self.fSMTPLog[1][0], 'starttls')
+    import ssl
+    self.assertEqual(self.fSMTPLog[1][1].verify_mode, ssl.CERT_REQUIRED)
+    self.assertEqual(self.fSMTPLog[2], ('login', 'site@example.com', 'secret-pw'))
+    (_, from_addr, to_addrs, text), = self._Sent()
+    self.assertEqual((from_addr, to_addrs), ('site@example.com', ['to@example.com']))
+    self.assertIn('To: to@example.com', text)
+    self.assertEqual(self.fSMTPLog[-1], ('quit',))
+
+  def test_unconfigured_mail_raises(self):
+    os.remove(tunejam.kEmailConf)
+    self.assertRaises(Exception, self._Real('_SendEmail'), 'to@example.com', 'S', 'B')
+    self.assertRaises(Exception, self._Real('_SendEmail'), 'to@example.com', 'S', 'B',
+                      job_id='a' * 32)
+    self.assertRaises(Exception, self._Real('_SendEmailsAsync'), ['to@example.com'], 'S', 'B')
+    self.assertEqual(os.listdir(tunejam.kEmailJobsDir), [])
+    self.assertEqual(self.fPopenCalls, [])
+
+  def _AssertJobStarted(self, job_id, recipients, subject, body):
+    (argv, kw), = self.fPopenCalls
+    job_path = os.path.join(tunejam.kEmailJobsDir, job_id + '.job')
+    self.assertEqual(argv, [sys.executable, '-I',
+                            os.path.join(_src_dir, 'website', 'mailer.py'),
+                            job_path, tunejam.kEmailConf])
+    self.assertNotIn('secret-pw', ' '.join(argv))
+    self.assertIs(kw['preexec_fn'], os.setsid)
+    self.assertTrue(kw['close_fds'])
+    self.assertEqual(kw['stdout'].name, os.devnull)
+    self.assertEqual(stat.S_IMODE(os.stat(job_path).st_mode), 0o660)
+    with open(job_path, encoding='utf-8') as f:
+      self.assertEqual(json.load(f), {'recipients': recipients,
+                                      'subject': subject, 'body': body})
+    status_path = os.path.join(tunejam.kEmailJobsDir, job_id + '.status')
+    with open(status_path) as f:
+      self.assertEqual(json.load(f), {'status': 'sending'})
+    self.assertEqual(self.fSMTPLog, [])
+    return job_path
+
+  def test_send_with_job_starts_helper(self):
+    self._Real('_SendEmail')('to@example.com', 'Sub\nject', 'Body', job_id='b' * 32)
+    self._AssertJobStarted('b' * 32, ['to@example.com'], 'Sub ject', 'Body')
+
+  def test_async_sends_one_job_for_all(self):
+    job_id = self._Real('_SendEmailsAsync')(['a@example.com', 'b@example.com'], 'S', 'B')
+    self._AssertJobStarted(job_id, ['a@example.com', 'b@example.com'], 'S', 'B')
+
+  def test_run_job_sends_and_reports_sent(self):
+    self._Real('_SendEmailsAsync')(['a@example.com', 'b@example.com'], 'S', '\xc9t\xe9')
+    (argv, kw), = self.fPopenCalls
+    mailer.RunJob(argv[3], argv[4])
+    self.assertFalse(os.path.exists(argv[3]))
+    self.assertEqual([entry[2] for entry in self._Sent()],
+                     [['a@example.com'], ['b@example.com']])
+    self.assertEqual(self.fSMTPLog[2], ('login', 'site@example.com', 'secret-pw'))
+    resp = self.fClient.get('/ajax/email-status/' + os.path.basename(argv[3])[:-4])
+    self.assertEqual(json.loads(resp.data), {'status': 'sent'})
+    self.assertEqual(os.listdir(tunejam.kEmailJobsDir), [])
+
+  def test_run_job_reports_error(self):
+    class CFailSMTP(CFakeSMTP):
+      def login(self, user, password):
+        import smtplib
+        raise smtplib.SMTPAuthenticationError(535, b'bad credentials')
+    self.fPatch.Set(mailer.smtplib, 'SMTP', CFailSMTP)
+    self._Real('_SendEmail')('to@example.com', 'S', 'B', job_id='c' * 32)
+    (argv, kw), = self.fPopenCalls
+    mailer.RunJob(argv[3], argv[4])
+    resp = json.loads(self.fClient.get('/ajax/email-status/' + 'c' * 32).data)
+    self.assertEqual(resp['status'], 'error')
+    self.assertIn('bad credentials', resp['error'])
+    self.assertEqual(self.fSMTPLog[-1], ('quit',))
+    self.assertEqual(self._Sent(), [])
+
+  def test_helper_process_runs_the_job(self):
+    # The real helper, started as the site starts it, against an SMTP
+    # port nothing listens on: it must read the job, remove it and
+    # report the failure in the status file
+    import socket
+    import subprocess
+    import time
+    sock = socket.socket()
+    sock.bind(('127.0.0.1', 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    with open(tunejam.kEmailConf, 'w') as f:
+      f.write('host=127.0.0.1\nport=%d\nusername=u\npassword=p\n' % port)
+    self.fPatch.Set(subprocess, 'Popen', self.fRealPopen)
+    self._Real('_SendEmail')('to@example.com', 'S', 'B', job_id='d' * 32)
+    status_path = os.path.join(tunejam.kEmailJobsDir, 'd' * 32 + '.status')
+    deadline = time.time() + 20
+    status = None
+    while time.time() < deadline:
+      with open(status_path) as f:
+        status = json.load(f)
+      if status['status'] != 'sending':
+        break
+      time.sleep(0.1)
+    self.assertEqual(status['status'], 'error', status)
+    self.assertEqual(os.listdir(tunejam.kEmailJobsDir), ['d' * 32 + '.status'])
+    self.assertEqual(stat.S_IMODE(os.stat(status_path).st_mode), 0o660)
 
 
 class CDecisionMailTests(CWebTestBase):

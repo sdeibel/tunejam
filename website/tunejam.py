@@ -14,8 +14,6 @@ import collections
 import hashlib
 import hmac
 import secrets
-import smtplib
-from email.mime.text import MIMEText
 
 # Wing debugging, on the macOS dev machine only.  Never on the server: there
 # the import would run whatever wingdbstub module sits on sys.path, and the
@@ -30,8 +28,9 @@ if sys.platform == 'darwin':
   sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 else:
   sys.path.append('/home/maint/music/src')
-  
+
 import utils
+import mailer
 
 from datetime import timedelta
 from flask import Flask, Response, request, send_file, make_response, redirect, session, jsonify, abort, g
@@ -14858,79 +14857,25 @@ def _OneLineHeader(value):
   return ' '.join(re.split(pattern, value)).strip()
 
 def _SendEmail(to_email, subject, body, job_id=None):
-  """Send an email via SMTP.
-  On Linux, shells out to the system Python 3 (which the Python 2.7
-  virtualenv needed for SSL; step 13 of the Python 3 plan sends from
-  this process instead).
-  If job_id is provided (Linux only): writes status to a job file and
-  does not wait for the subprocess — it outlives the CGI process."""
+  """Send an email via SMTP, from this process (mailer.SendAll).
+  If job_id is given (off macOS): write the job and its status file and
+  start a detached helper that sends it (mailer.StartJob) without
+  waiting: it outlives the CGI process, and /ajax/email-status polls
+  the job's status."""
   subject = _OneLineHeader(subject)
   utils.CheckSingleLine(to_email, 'email address')
   config = ReadEmailConfig()
   if not config.get('host'):
     raise Exception('Email not configured')
-
-  from_addr = config.get('from_address', config['username'])
-
-  if sys.platform == 'darwin':
-    from email.header import Header
-    msg = MIMEText(body, 'plain', 'utf-8')
-    msg['Subject'] = Header(subject, 'utf-8')
-    msg['From'] = from_addr
-    msg['To'] = to_email
-    server = smtplib.SMTP(config['host'], int(config.get('port', 587)))
-    server.starttls()
-    server.login(config['username'], config['password'])
-    server.sendmail(from_addr, [to_email], msg.as_string())
-    server.quit()
+  if job_id:
+    mailer.StartJob(kEmailJobsDir, job_id, [to_email], subject, body, kEmailConf)
   else:
-    import subprocess
-    send_script = """
-import smtplib
-from email.mime.text import MIMEText
-msg = MIMEText(%r)
-msg['Subject'] = %r
-msg['From'] = %r
-msg['To'] = %r
-server = smtplib.SMTP(%r, %d)
-server.starttls()
-server.login(%r, %r)
-server.sendmail(%r, [%r], msg.as_string())
-server.quit()
-""" % (body, subject, from_addr, to_email,
-       config['host'], int(config.get('port', 587)),
-       config['username'], config['password'],
-       from_addr, to_email)
-    if job_id:
-      status_path = os.path.join(kEmailJobsDir, job_id + '.status')
-      with utils.OpenText(status_path, 'w') as f:
-        f.write('{"status":"sending"}')
-      script = """
-import json
-status_path = %r
-try:
-%s
-    with open(status_path, 'w') as f:
-        json.dump({"status": "sent"}, f)
-except Exception as e:
-    with open(status_path, 'w') as f:
-        json.dump({"status": "error", "error": str(e)}, f)
-""" % (status_path, '\n'.join('    ' + line for line in send_script.strip().split('\n')))
-      proc = subprocess.Popen(['/usr/bin/python3', '-c', script],
-                              stdout=open(os.devnull, 'w'),
-                              stderr=open(os.devnull, 'w'),
-                              close_fds=True)
-    else:
-      proc = subprocess.Popen(['/usr/bin/python3', '-c', send_script],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-      out, err = proc.communicate()
-      if proc.returncode != 0:
-        raise Exception('Email send failed: %s' % err.decode('utf-8', 'replace'))
+    mailer.SendAll(config, [to_email], subject, body)
 
 def _SendEmailsAsync(recipients, subject, body):
-  """Send email to multiple recipients via a single detached subprocess.
-  Returns a job_id for status polling. On macOS, sends synchronously
-  and returns None."""
+  """Send email to multiple recipients through one detached helper
+  (mailer.StartJob), over one SMTP connection.  Returns a job_id for
+  status polling.  On macOS, sends synchronously and returns None."""
   subject = _OneLineHeader(subject)
   for email in recipients:
     utils.CheckSingleLine(email, 'email address')
@@ -14942,45 +14887,9 @@ def _SendEmailsAsync(recipients, subject, body):
   config = ReadEmailConfig()
   if not config.get('host'):
     raise Exception('Email not configured')
-
-  from_addr = config.get('from_address', config['username'])
   import uuid
   job_id = uuid.uuid4().hex
-  status_path = os.path.join(kEmailJobsDir, job_id + '.status')
-  with utils.OpenText(status_path, 'w') as f:
-    f.write('{"status":"sending"}')
-
-  import subprocess
-  script = """
-import smtplib, json
-from email.mime.text import MIMEText
-status_path = %r
-recipients = %r
-try:
-    server = smtplib.SMTP(%r, %d)
-    server.starttls()
-    server.login(%r, %r)
-    for to_email in recipients:
-        msg = MIMEText(%r)
-        msg['Subject'] = %r
-        msg['From'] = %r
-        msg['To'] = to_email
-        server.sendmail(%r, [to_email], msg.as_string())
-        del msg
-    server.quit()
-    with open(status_path, 'w') as f:
-        json.dump({"status": "sent"}, f)
-except Exception as e:
-    with open(status_path, 'w') as f:
-        json.dump({"status": "error", "error": str(e)}, f)
-""" % (status_path, recipients,
-       config['host'], int(config.get('port', 587)),
-       config['username'], config['password'],
-       body, subject, from_addr, from_addr)
-  proc = subprocess.Popen(['/usr/bin/python3', '-c', script],
-                          stdout=open(os.devnull, 'w'),
-                          stderr=open(os.devnull, 'w'),
-                          close_fds=True)
+  mailer.StartJob(kEmailJobsDir, job_id, recipients, subject, body, kEmailConf)
   return job_id
 
 @app.route('/ajax/email-status/<job_id>')
@@ -15011,11 +14920,12 @@ def ajax_email_status(job_id):
     except:
       pass
 
-  # Garbage-collect stale status files (older than 1 hour)
+  # Garbage-collect stale status files (older than 1 hour), and job files
+  # a helper that never ran left behind
   try:
     now = time.time()
     for fn in os.listdir(kEmailJobsDir):
-      if fn.endswith('.status'):
+      if fn.endswith((mailer.kStatusSuffix, mailer.kJobSuffix)):
         fp = os.path.join(kEmailJobsDir, fn)
         if now - os.path.getmtime(fp) > 3600:
           os.remove(fp)
@@ -15274,16 +15184,7 @@ def _UpdateEmailConfigForChange(old_email, new_email):
 
 def ReadEmailConfig():
   """Read email config file, return dict of key=value pairs."""
-  config = {}
-  if not os.path.exists(kEmailConf):
-    return config
-  with utils.OpenText(kEmailConf) as f:
-    for line in f:
-      line = line.strip()
-      if '=' in line and not line.startswith('#'):
-        key, val = line.split('=', 1)
-        config[key.strip()] = val.strip()
-  return config
+  return mailer.ReadConfig(kEmailConf)
 
 def WriteEmailConfig(key, value):
   """Rewrite email.conf, updating a single key's value while preserving all other lines."""

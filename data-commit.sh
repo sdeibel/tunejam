@@ -31,11 +31,13 @@ for secret in config/secret_key; do
 done
 
 # Server runtime state that changes on every use and is of no value in
-# the data repo (website/tunejam.py's CheckActionRate counts), and the
-# temp files utils.WriteFileAtomic renames over an event, the event
-# order or a tune's .spec, which a process killed mid-write would leave
-# behind
+# the data repo (website/tunejam.py's CheckActionRate counts, the mail
+# jobs and their status files, website/mailer.py, a job holding a login
+# link), and the temp files utils.WriteFileAtomic renames over an event,
+# the event order or a tune's .spec, which a process killed mid-write
+# would leave behind
 for state in config/rate-limits.json config/rate-limits.json.lock 'config/rate-limits.json.*.tmp' \
+             config/email-jobs/ \
              'events/*.evt.*.tmp' 'events/_order.json.*.tmp' 'db/*.spec.*.tmp'; do
   if ! git check-ignore -q "$state"; then
     mkdir -p .git/info
