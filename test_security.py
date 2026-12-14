@@ -3,9 +3,10 @@
 """Security tests: the session secret key, line-break injection into the
 line-based data files, and the /check-url link checker.
 
-No real mail is sent (_SendEmail is stubbed), no network is used (curl is
-replaced by a fake Popen and only IP-literal URLs reach it), and every data
-file written goes to a temporary directory."""
+No real mail is sent (_SendEmail and _SendEmailsAsync are stubbed and the
+digest hook is removed), no network is used (curl is replaced by a fake
+Popen and only IP-literal URLs reach it), and every data file written goes
+to a temporary directory, on any platform."""
 
 import io
 import json
@@ -50,8 +51,33 @@ class CSecurityTestBase(unittest.TestCase):
     self.fMail = []
     self.fPatch.Set(tunejam, '_SendEmail',
                     lambda *args, **kw: self.fMail.append((args, kw)))
-    for name in ('tokens', 'profiles', 'events', 'db'):
+    # Off macOS the real one reads email.conf and starts a detached SMTP
+    # sender, so it is stubbed too, and every config path points into
+    # fTmp: no test may reach real mail or write the real data dir
+    self.fPatch.Set(tunejam, '_SendEmailsAsync', self._FakeSendEmailsAsync)
+    for name in ('tokens', 'profiles', 'events', 'db', 'site-config',
+                 'site-config/email-jobs', 'site-config/publish-requests',
+                 'site-config/editor-requests', 'site-config/notes', 'log'):
       os.mkdir(os.path.join(self.fTmp, name))
+    config = os.path.join(self.fTmp, 'site-config')
+    for name, fn in (('kEmailConf', 'email.conf'),
+                     ('kEmailJobsDir', 'email-jobs'),
+                     ('kRateLimitFile', 'rate-limits.json'),
+                     ('kDigestLastCheck', 'digest-last-check.txt'),
+                     ('kNotificationLog', 'notifications.log'),
+                     ('kNotificationLastSent', 'notifications-last-sent.txt'),
+                     ('kNotificationLastRead', 'notifications-last-read.txt'),
+                     ('kPublishRequestDir', 'publish-requests'),
+                     ('kEditorRequestDir', 'editor-requests'),
+                     ('kNotesDir', 'notes')):
+      self.fPatch.Set(tunejam, name, os.path.join(config, fn))
+    self.fPatch.Set(tunejam, 'kLogDir', os.path.join(self.fTmp, 'log'))
+    # The digest hook starts crontask.py --digest-only off macOS, which
+    # reads the real data and mails the real admins
+    funcs = tunejam.app.before_request_funcs.setdefault(None, [])
+    saved_funcs = list(funcs)
+    funcs[:] = [f for f in funcs if f.__name__ != '_check_digest']
+    self.addCleanup(funcs.__setitem__, slice(None), saved_funcs)
     self.fPatch.Set(tunejam, 'kTokenDir', os.path.join(self.fTmp, 'tokens'))
     self.fPatch.Set(tunejam, 'kProfileDir', os.path.join(self.fTmp, 'profiles'))
     self.fPatch.Set(utils, 'kEventsLoc', os.path.join(self.fTmp, 'events'))
@@ -68,6 +94,17 @@ class CSecurityTestBase(unittest.TestCase):
   def tearDown(self):
     self.fPatch.RestoreAll()
     shutil.rmtree(self.fTmp)
+
+  def _FakeSendEmailsAsync(self, recipients, subject, body):
+    """Record one fMail entry per recipient, as _SendEmail's stub does,
+    after the real function's checks, and return a fake job id."""
+    subject = tunejam._OneLineHeader(subject)
+    for email in recipients:
+      utils.CheckSingleLine(email, 'email address')
+    job_id = 'f' * 32
+    for email in recipients:
+      self.fMail.append(((email, subject, body), {'job_id': job_id}))
+    return job_id
 
   def _TokenFiles(self):
     return os.listdir(tunejam.kTokenDir)
@@ -555,7 +592,6 @@ class CWebTestBase(CSecurityTestBase):
     self.fPatch.Set(utils, 'kCacheLoc', os.path.join(self.fTmp, 'cache'))
     self.fPatch.Set(utils, 'kRecordingsDir', os.path.join(self.fTmp, 'recordings'))
     self.fPatch.Set(utils, 'kRecordingsArchiveDir', os.path.join(self.fTmp, 'recordings', 'archive'))
-    self.fPatch.Set(tunejam, 'kRateLimitFile', os.path.join(self.fTmp, 'config', 'rate-limits.json'))
 
   def _Event(self, name='evt', title='Jam', owner='user@example.com', private=0):
     event = utils.CEvent(name)
