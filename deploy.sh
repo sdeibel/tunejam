@@ -59,6 +59,16 @@ if [ -d "$DATA_DIR/.git" ]; then
   echo ""
 fi
 
+# ── Check data file names ────────────────────────────────────
+# Lists tune and event files whose names fail utils.IsSafeName, which the
+# site skips, so a rule change is caught here instead of by users.  Silent
+# when all pass; only reports, never stops the deploy.
+
+if [ -d "$DATA_DIR" ]; then
+  "$PYTHON" -E -s -B "$SCRIPT_DIR/website/check_names.py" "$DATA_DIR" \
+    || echo "Warning: checking data file names failed" >&2
+fi
+
 # ── Remove Wing debug stub leftovers ─────────────────────────
 # A debugger stub on the server would let whoever controls the folder it
 # points at run code in the web app.  tunejam.py imports it on macOS only,
