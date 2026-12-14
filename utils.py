@@ -1151,17 +1151,6 @@ M:%(meter)s
         
         return drawing
         
-    def MakeChordsEPS(self):
-        
-        drawing = self.MakeChordsDrawing()
-                
-        # Render drawing to EPS file
-        filename, up_to_date = self._GetCacheFile('chords.eps')
-        if not up_to_date:
-            renderPS.drawToFile(drawing, filename)
-        
-        return filename
-        
     def _GetCacheFile(self, basename):
         
         dirname = CacheDir('tune')
