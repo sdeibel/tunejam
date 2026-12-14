@@ -1394,6 +1394,42 @@ class CPageTypeTests(CWebTestBase):
     self.assertNotIn('pagetype=x', resp.data)
 
 
+class CPrintUnknownNameTests(CWebTestBase):
+  """/print/book/<name> and /print/event/<name> for a book or event that
+  doesn't exist are a 404, not a 500"""
+
+  def test_unknown_book_is_404(self):
+    for path in ('/print/book/nosuchbook', '/print/book/x.book', '/print/book'):
+      resp = self.fClient.get(path)
+      self.assertEqual(resp.status_code, 404, path)
+
+  def test_known_book_is_printed(self):
+    with open(os.path.join(utils.kDatabaseDir, 'pbook.book'), 'w') as f:
+      f.write('Print Book\nSubtitle\nDate\nContact\n--\n# no sets\n')
+    pdf = os.path.join(self.fTmp, 'pbook.pdf')
+    with open(pdf, 'wb') as f:
+      f.write('%PDF-1.4\n')
+    names = []
+    def generate(book):
+      names.append(book.name)
+      return pdf
+    self.fPatch.Set(tunejam, 'generate_book_pdf', generate)
+    resp = self.fClient.get('/print/book/pbook')
+    self.assertEqual(resp.status_code, 200)
+    self.assertEqual(names, ['pbook'])
+
+  def test_unknown_event_is_404(self):
+    for path in ('/print/event/nosuchevent', '/print/event/x.evt', '/print/event'):
+      resp = self.fClient.get(path)
+      self.assertEqual(resp.status_code, 404, path)
+
+  def test_known_private_event_still_checked(self):
+    self._Event(name='pevt', private=1)
+    resp = self.fClient.get('/print/event/pevt')
+    self.assertEqual(resp.status_code, 200)
+    self.assertIn('This event is private.', resp.data)
+
+
 class CQuietBookRegenerationTests(CWebTestBase):
   """The hourly cron (crontask.py --quiet) mails whatever it prints, so a
   book regeneration must print only real problems"""

@@ -10344,6 +10344,11 @@ def doprint(format=None, bookname=None):
   
   elif format == 'book':
     import setsheets
+    # CBook treats a name ending in .book as a path, and fails on a
+    # missing book with a 500 (or exit, outside CGI)
+    if (not utils.IsSafeName(bookname)
+        or not os.path.isfile(os.path.join(utils.kDatabaseDir, bookname+'.book'))):
+      abort(404)
     book = utils.CBook(bookname)
     pdf = generate_book_pdf(book)
     return send_file(pdf, mimetype='application/pdf')
@@ -10362,6 +10367,10 @@ def doprint(format=None, bookname=None):
   
   elif format == 'event':
     import sessbook
+    # ReadEvent leaves an unknown event blank, which fails to print
+    if (not utils.IsSafeName(bookname)
+        or not os.path.isfile(os.path.join(utils.kEventsLoc, bookname+'.evt'))):
+      abort(404)
     event = utils.CEvent(bookname)
     event.ReadEvent()
     if event.private and not CanViewEvent(event):
