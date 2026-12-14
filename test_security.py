@@ -1069,6 +1069,143 @@ class CNonASCIIEventTests(CWebTestBase):
     self.assertIn(self.kRenamed.encode('utf-8'), log)
 
 
+class CNonASCIIMixTests(CWebTestBase):
+  """Pages and mail that put values read from data files (UTF-8 bytes)
+  beside request, URL and JSON values (unicode), with non-ASCII in both."""
+
+  kText = u'\xc9t\xe9 Caf\xe9'
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    for name in ('notes', 'publish-requests', 'editor-requests'):
+      os.mkdir(os.path.join(self.fTmp, name))
+    self.fPatch.Set(tunejam, 'kNotesDir', os.path.join(self.fTmp, 'notes'))
+    self.fPatch.Set(tunejam, 'kPublishRequestDir', os.path.join(self.fTmp, 'publish-requests'))
+    self.fPatch.Set(tunejam, 'kEditorRequestDir', os.path.join(self.fTmp, 'editor-requests'))
+    self.fUtf8 = self.kText.encode('utf-8')
+
+  def _PostJSON(self, path, data):
+    return self._Post(path, data=json.dumps(data), content_type='application/json')
+
+  def _AssertPage(self, path, *expected):
+    resp = self.fClient.get(path)
+    self.assertEqual(resp.status_code, 200, path)
+    for text in expected:
+      self.assertIn(text, resp.data, path)
+    return resp
+
+  def test_notes_with_non_ascii_text_and_display_name(self):
+    # Note text is stored as JSON (unicode when read) and the display
+    # name in the .profile file (bytes when read)
+    self._Tune('ete', title=self.fUtf8)
+    event = self._Event('evt', title=self.fUtf8)
+    event.sets = ['ete']
+    event.WriteEvent()
+    self._LogIn('user@example.com', 'admin')
+    resp = self._PostJSON('/ajax/profile/display-name', {'display_name': self.kText + u' Name'})
+    self.assertEqual(resp.status_code, 200)
+    for target_type, target_id in (('tune', 'ete'), ('event', 'evt'), ('set_tune', 'ete:ete')):
+      resp = self._PostJSON('/ajax/notes/add', {'target_type': target_type, 'target_id': target_id,
+                                                'text': self.kText + u' <note>', 'event_sid': 'evt'})
+      self.assertTrue(json.loads(resp.data)['ok'])
+    note = self.fUtf8 + ' &lt;note&gt;'
+    self._AssertPage('/tune/ete', note, self.fUtf8 + ' Name')
+    self._AssertPage('/event/evt', note, self.fUtf8 + ' Name')
+    self._AssertPage('/sets/ete', note)
+    self._AssertPage('/sets/ete&event=evt', note)
+
+  def test_non_ascii_coowner_email(self):
+    # The co-owner is read back from the .evt file as UTF-8 bytes and
+    # its profile hash must not fail to encode them
+    self._Event('evt', title=self.fUtf8)
+    self._LogIn('user@example.com', 'admin')
+    resp = self._Post('/event/evt/settings', data={'action': 'add_coowner',
+                                                   'email': self.kText + u'@example.com'})
+    self.assertEqual(resp.status_code, 303)
+    self._AssertPage('/event/evt', (self.kText.lower() + u'@example.com').encode('utf-8'))
+    self.assertEqual(tunejam._ProfileHash(self.kText + u'@x.org'),
+                     tunejam._ProfileHash((self.kText + u'@x.org').encode('utf-8')))
+
+  def test_non_ascii_set_title_and_edit_link(self):
+    import urllib
+    self._Tune('ete', title=self.fUtf8)
+    self._LogIn('user@example.com', 'admin')
+    title = urllib.quote(self.fUtf8)
+    self._AssertPage('/sets/ete&title=' + title, self.fUtf8, '/tune/ete/edit?return=')
+    self._AssertPage('/tune/ete/edit?return=' + urllib.quote('/sets/ete&title=' + title, safe=''),
+                     urllib.quote('/sets/ete&title=' + title, safe=''))
+
+  def test_request_mails_mix_title_bytes_and_form_unicode(self):
+    self._LogIn('reg@example.com', 'regular')
+    self._PostJSON('/ajax/profile/display-name', {'display_name': self.kText})
+    self._Event('evt', title=self.fUtf8, owner='reg@example.com', private=1)
+    self._Post('/event/evt/settings', data={'action': 'toggle_private'})
+    self._PostJSON('/ajax/profile/request-editor', {})
+    self._LogIn('user@example.com', 'admin')
+    self._PostJSON(tunejam.kAdminRoute + '/publish/deny',
+                   {'event_sid': 'evt', 'notes': self.kText + u' notes'})
+    self._PostJSON(tunejam.kAdminRoute + '/editor/deny',
+                   {'email': 'reg@example.com', 'notes': self.kText + u' notes'})
+    subjects = [args[1] for args, kw in self.fMail]
+    self.assertEqual(subjects, [u'Publish Request: ' + self.kText,
+                                u'Editor Request: ' + self.kText,
+                                u'Publish Request Denied: ' + self.kText,
+                                'Editor Request Denied'])
+    for args, kw in self.fMail:
+      self.assertTrue(isinstance(args[2], unicode), args)
+    self.assertIn(self.kText + u' notes', self.fMail[2][0][2])
+    self.assertIn(self.kText + u' notes', self.fMail[3][0][2])
+
+  def _RealSendEmail(self):
+    return [v for o, n, v in self.fPatch.fSaved if o is tunejam and n == '_SendEmail'][0]
+
+  def test_send_email_on_linux_gives_python3_unicode(self):
+    # The Linux send script is Python 3 source holding the repr() of
+    # subject and body: the repr() of UTF-8 bytes reads back as mojibake
+    scripts = []
+    class CProc(object):
+      returncode = 0
+      def communicate(self):
+        return '', ''
+    def fake_popen(args, **kw):
+      scripts.append(args[-1])
+      return CProc()
+    import subprocess
+    self.fPatch.Set(subprocess, 'Popen', fake_popen)
+    self.fPatch.Set(tunejam.sys, 'platform', 'linux2')
+    self.fPatch.Set(tunejam, 'ReadEmailConfig', lambda: {
+      'host': 'smtp.example.com', 'username': 'site@example.com', 'password': 'pw'})
+    self._RealSendEmail()('admin@example.com', 'Digest: ' + self.fUtf8, 'Tune "%s"' % self.fUtf8)
+    self.assertEqual(len(scripts), 1)
+    self.assertIn(repr(u'Digest: ' + self.kText), scripts[0])
+    self.assertIn(repr(u'Tune "%s"' % self.kText), scripts[0])
+
+  def test_send_email_on_macos_encodes_utf8(self):
+    sent = []
+    class CSMTP(object):
+      def __init__(self, host, port):
+        pass
+      def starttls(self):
+        pass
+      def login(self, user, password):
+        pass
+      def sendmail(self, from_addr, to_addrs, text):
+        sent.append(text)
+      def quit(self):
+        pass
+    self.fPatch.Set(tunejam.smtplib, 'SMTP', CSMTP)
+    self.fPatch.Set(tunejam.sys, 'platform', 'darwin')
+    self.fPatch.Set(tunejam, 'ReadEmailConfig', lambda: {
+      'host': 'smtp.example.com', 'username': 'site@example.com', 'password': 'pw'})
+    self._RealSendEmail()('admin@example.com', u'Publish: ' + self.kText, self.fUtf8 + ' body')
+    import email
+    msg = email.message_from_string(sent[0])
+    self.assertEqual(msg.get_content_charset(), 'utf-8')
+    self.assertEqual(msg.get_payload(decode=True), self.fUtf8 + ' body')
+    subject = email.header.decode_header(msg['Subject'])[0]
+    self.assertEqual(subject[0].decode(subject[1]), u'Publish: ' + self.kText)
+
+
 class CIndexPageTests(CWebTestBase):
 
   def test_tune_without_key_is_listed_on_key_indexes(self):

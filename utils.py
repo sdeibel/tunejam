@@ -2090,6 +2090,11 @@ def TuneInUseBy(tune_name):
     """Check if a tune is referenced by any books or events.
     Returns list of (type, name) tuples describing where the tune is used."""
     results = []
+    if isinstance(tune_name, unicode):
+        # A name from the URL is unicode and the lines read below are
+        # UTF-8 bytes: comparing it to a non-ASCII line (an event title)
+        # raises UnicodeWarning
+        tune_name = tune_name.encode('utf-8')
 
     # Check .book files in db/
     for fn in os.listdir(kDatabaseDir):

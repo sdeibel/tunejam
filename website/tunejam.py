@@ -332,10 +332,21 @@ def _check_route_names():
       ok = bool(_kNameArgRe.match(value))
     elif name in _kSetArgs:
       ok = bool(_kSetArgRe.match(value))
+    elif name == 'spec':
+      # Free text (title=...): pass it on as UTF-8 bytes, like the tune
+      # and event titles read from the data files it is shown beside
+      if isinstance(value, unicode):
+        args[name] = value.encode('utf-8')
+      continue
     else:
       continue
     if not ok:
       abort(404)
+    # Flask gives path parts as unicode.  These are ASCII, so pass them
+    # on as str: a page or message built from a unicode one turns
+    # unicode, and then fails to join with a non-ASCII title read from
+    # a data file as UTF-8 bytes
+    args[name] = str(value)
   return None
 
 @app.before_request
@@ -1880,8 +1891,8 @@ def admin_publish_approve():
     job_id = uuid.uuid4().hex if sys.platform != 'darwin' else None
     try:
       _SendPublishApproval(req['requestor'], event.title, sid, job_id=job_id)
-    except:
-      pass
+    except Exception as e:
+      sys.stderr.write('Publish approval email failed: %r\n' % e)
     LogNotification('admin', 'Publish approved: "%s" for %s by %s' % (event.title, req['requestor'], GetUserEmail() or 'anonymous'))
   return json.dumps({'ok': True, 'job_id': job_id})
 
@@ -1904,8 +1915,8 @@ def admin_publish_deny():
     job_id = uuid.uuid4().hex if sys.platform != 'darwin' else None
     try:
       _SendPublishDenial(req['requestor'], event.title, sid, notes, job_id=job_id)
-    except:
-      pass
+    except Exception as e:
+      sys.stderr.write('Publish denial email failed: %r\n' % e)
   if req:
     LogNotification('admin', 'Publish denied for %s by %s' % (req['requestor'], GetUserEmail() or 'anonymous'))
   return json.dumps({'ok': True, 'job_id': job_id})
@@ -1948,8 +1959,8 @@ def admin_editor_approve():
   job_id = uuid.uuid4().hex if sys.platform != 'darwin' else None
   try:
     _SendEditorApproval(email, job_id=job_id)
-  except:
-    pass
+  except Exception as e:
+    sys.stderr.write('Editor approval email failed: %r\n' % e)
   LogNotification('admin', 'Editor approved: %s by %s' % (email, GetUserEmail() or 'anonymous'))
   editors = GetEditorEmails()
   names = {e: GetDisplayName(e) for e in editors}
@@ -1971,8 +1982,8 @@ def admin_editor_deny():
     job_id = uuid.uuid4().hex if sys.platform != 'darwin' else None
     try:
       _SendEditorDenial(email, notes, job_id=job_id)
-    except:
-      pass
+    except Exception as e:
+      sys.stderr.write('Editor denial email failed: %r\n' % e)
   LogNotification('admin', 'Editor denied: %s by %s' % (email, GetUserEmail() or 'anonymous'))
   return json.dumps({'ok': True, 'job_id': job_id})
 
@@ -7866,6 +7877,10 @@ def tune_edit(tune):
   return_url = SafeLocalPath(request.args.get('return'), None)
   if return_url:
     import urllib
+    # As UTF-8 bytes: urllib.quote raises KeyError on non-ASCII unicode
+    # (a set title in the return path), and the page is UTF-8 bytes
+    if isinstance(return_url, unicode):
+      return_url = return_url.encode('utf-8')
     save_action = '/tune/%s/save?return=%s' % (tune, urllib.quote(return_url, safe=''))
     cancel_url = return_url
   else:
@@ -14651,8 +14666,8 @@ def ajax_profile_request_editor():
   job_id = None
   try:
     job_id = _SendEditorRequestNotification(email)
-  except:
-    pass
+  except Exception as e:
+    sys.stderr.write('Editor request email failed: %r\n' % e)
   return json.dumps({'ok': True, 'job_id': job_id})
 
 def _ArchiveTune(tune_name):
@@ -14826,13 +14841,29 @@ def _OneLineHeader(value):
     pattern = '[\r\n\x0b\x0c\x1c-\x1e]+'
   return ' '.join(re.split(pattern, value)).strip()
 
+def _MailText(value):
+  """Return value as unicode, for a mail subject or body or a value
+  formatted into one.  Titles and names read from data files are UTF-8
+  bytes and request values unicode: formatting a non-ASCII value of one
+  kind into the other raises UnicodeDecodeError.  And the Linux send
+  script must get unicode, whose repr() Python 3 reads back as the same
+  text; the repr() of UTF-8 bytes reads back as mojibake."""
+  if value is None:
+    return u''
+  if isinstance(value, str):
+    return value.decode('utf-8', 'replace')
+  if not isinstance(value, unicode):
+    return unicode(value)
+  return value
+
 def _SendEmail(to_email, subject, body, job_id=None):
   """Send an email via SMTP.
   On Linux, shells out to system Python 3 for SSL support since the
   Python 2.7 virtualenv lacks it.
   If job_id is provided (Linux only): writes status to a job file and
   does not wait for the subprocess — it outlives the CGI process."""
-  subject = _OneLineHeader(subject)
+  subject = _OneLineHeader(_MailText(subject))
+  body = _MailText(body)
   utils.CheckSingleLine(to_email, 'email address')
   config = ReadEmailConfig()
   if not config.get('host'):
@@ -14841,8 +14872,9 @@ def _SendEmail(to_email, subject, body, job_id=None):
   from_addr = config.get('from_address', config['username'])
 
   if sys.platform == 'darwin':
-    msg = MIMEText(body)
-    msg['Subject'] = subject
+    from email.header import Header
+    msg = MIMEText(body.encode('utf-8'), 'plain', 'utf-8')
+    msg['Subject'] = Header(subject, 'utf-8')
     msg['From'] = from_addr
     msg['To'] = to_email
     server = smtplib.SMTP(config['host'], int(config.get('port', 587)))
@@ -14898,7 +14930,8 @@ def _SendEmailsAsync(recipients, subject, body):
   """Send email to multiple recipients via a single detached subprocess.
   Returns a job_id for status polling. On macOS, sends synchronously
   and returns None."""
-  subject = _OneLineHeader(subject)
+  subject = _OneLineHeader(_MailText(subject))
+  body = _MailText(body)
   for email in recipients:
     utils.CheckSingleLine(email, 'email address')
   if sys.platform == 'darwin':
@@ -15000,10 +15033,12 @@ def _SendPublishRequestNotification(event_sid, event_title, requestor_email):
     base_url = 'http://music.cambridgeny.net'
 
   admin_url = '%s%s' % (base_url, kAdminRoute)
-  name = GetDisplayName(requestor_email)
-  body = ('%s (%s) has requested to publish the event "%s".\n\n'
-          'Review the request on the admin page:\n%s\n' % (name, requestor_email, event_title, admin_url))
-  subject = 'Publish Request: %s' % event_title
+  name = _MailText(GetDisplayName(requestor_email))
+  event_title = _MailText(event_title)
+  body = (u'%s (%s) has requested to publish the event "%s".\n\n'
+          u'Review the request on the admin page:\n%s\n'
+          % (name, _MailText(requestor_email), event_title, admin_url))
+  subject = u'Publish Request: %s' % event_title
   _SendEmailsAsync(GetAdminEmails(), subject, body)
 
 def _SendPublishApproval(requestor_email, event_title, event_sid, job_id=None):
@@ -15013,9 +15048,10 @@ def _SendPublishApproval(requestor_email, event_title, event_sid, job_id=None):
   else:
     base_url = 'http://music.cambridgeny.net'
   event_url = '%s/event/%s' % (base_url, event_sid)
-  body = ('Your event "%s" has been approved and is now public on '
-          'Cambridge NY Traditional Music.\n\n%s\n' % (event_title, event_url))
-  subject = 'Event Published: %s' % event_title
+  event_title = _MailText(event_title)
+  body = (u'Your event "%s" has been approved and is now public on '
+          u'Cambridge NY Traditional Music.\n\n%s\n' % (event_title, event_url))
+  subject = u'Event Published: %s' % event_title
   _SendEmail(requestor_email, subject, body, job_id=job_id)
 
 def _SendPublishDenial(requestor_email, event_title, event_sid, admin_notes, job_id=None):
@@ -15025,10 +15061,11 @@ def _SendPublishDenial(requestor_email, event_title, event_sid, admin_notes, job
   else:
     base_url = 'http://music.cambridgeny.net'
   event_url = '%s/event/%s' % (base_url, event_sid)
-  body = 'Your request to publish the event "%s" was not approved.\n\n%s\n' % (event_title, event_url)
+  event_title = _MailText(event_title)
+  body = u'Your request to publish the event "%s" was not approved.\n\n%s\n' % (event_title, event_url)
   if admin_notes:
-    body += '\nNotes from admin:\n%s\n' % admin_notes
-  subject = 'Publish Request Denied: %s' % event_title
+    body += u'\nNotes from admin:\n%s\n' % _MailText(admin_notes)
+  subject = u'Publish Request Denied: %s' % event_title
   _SendEmail(requestor_email, subject, body, job_id=job_id)
 
 def _SendEditorRequestNotification(requestor_email):
@@ -15040,10 +15077,11 @@ def _SendEditorRequestNotification(requestor_email):
     base_url = 'http://music.cambridgeny.net'
 
   admin_url = '%s%s' % (base_url, kAdminRoute)
-  name = GetDisplayName(requestor_email)
-  body = ('%s (%s) has requested global editing permissions.\n\n'
-          'Review the request on the admin page:\n%s\n' % (name, requestor_email, admin_url))
-  subject = 'Editor Request: %s' % name
+  name = _MailText(GetDisplayName(requestor_email))
+  body = (u'%s (%s) has requested global editing permissions.\n\n'
+          u'Review the request on the admin page:\n%s\n'
+          % (name, _MailText(requestor_email), admin_url))
+  subject = u'Editor Request: %s' % name
   return _SendEmailsAsync(GetAdminEmails(), subject, body)
 
 def _SendEditorApproval(requestor_email, job_id=None):
@@ -15057,7 +15095,7 @@ def _SendEditorDenial(requestor_email, admin_notes, job_id=None):
   """Notify a user that their editor request was denied."""
   body = 'Your request for global editing permissions on Cambridge NY Traditional Music was not approved.\n'
   if admin_notes:
-    body += '\nNotes from admin:\n%s\n' % admin_notes
+    body += u'\nNotes from admin:\n%s\n' % _MailText(admin_notes)
   subject = 'Editor Request Denied'
   _SendEmail(requestor_email, subject, body, job_id=job_id)
 
@@ -15510,7 +15548,12 @@ if not os.path.exists(kProfileDir):
   os.makedirs(kProfileDir)
 
 def _ProfileHash(email):
-  """Return MD5 hex digest for an email, used as profile identifier in URLs."""
+  """Return MD5 hex digest for an email, used as profile identifier in URLs.
+  The email may be unicode (from a request) or UTF-8 bytes (read from an
+  .evt or .profile file): both give the same hash, lowercased as unicode,
+  so a non-ASCII address neither fails to encode nor hashes two ways."""
+  if isinstance(email, str):
+    email = email.decode('utf-8', 'replace')
   return hashlib.md5(email.lower().encode('utf-8')).hexdigest()
 
 def _ProfilePath(email):
@@ -15562,8 +15605,9 @@ if not os.path.exists(kNotesDir):
 
 def _NotesPath(email):
   """Return path to notes file for the given email."""
-  h = hashlib.md5(email.lower().encode('utf-8')).hexdigest()
-  return os.path.join(kNotesDir, h + '.notes')
+  # Same hash as the profile: _EmailFromHash finds a notes file's owner
+  # through it
+  return os.path.join(kNotesDir, _ProfileHash(email) + '.notes')
 
 def _ReadNotes(email):
   """Load notes array from JSON file. Returns [] if no file."""
@@ -16665,6 +16709,10 @@ margin-top:0px;
         pass
       if CanEditTune(tune_obj):
         import urllib
+        # urllib.quote raises KeyError on non-ASCII unicode (a set title
+        # in the request path): quote the UTF-8 bytes
+        if isinstance(return_url, unicode):
+          return_url = return_url.encode('utf-8')
         edit_url = '/tune/%s/edit?return=%s' % (tune, urllib.quote(return_url, safe=''))
         any_editable = True
     parts.extend(CreateTuneHTML(tune, pagetype, metadata,
@@ -16694,13 +16742,14 @@ def _RenderOneNote(note, owner_email, display_name, is_own, can_make_public, is_
   """Render a single note as inline text with edit-in-place support."""
   note_id = note['id']
   is_public = note.get('public', False)
-  raw_text = note.get('text', '')
-  # Escape HTML in text, convert newlines to <br>
-  text_html = raw_text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('\n', '<br>')
-  escaped_raw = raw_text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;').replace('\n', '&#10;')
+  # Note text comes from JSON (unicode) and the display name from the
+  # profile file (UTF-8 bytes): Esc() gives UTF-8 bytes for both, so a
+  # non-ASCII note and name can share the page
+  raw_text = Esc(note.get('text', ''))
+  text_html = raw_text.replace('\n', '<br>')
+  escaped_raw = raw_text.replace('\n', '&#10;')
 
-  shown_name = display_name
-  esc_name = shown_name.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+  esc_name = Esc(display_name)
 
   # Attribution line
   attr_parts = []
@@ -17202,10 +17251,12 @@ def _RenderOneSetTuneNote(note, owner_email, is_own, can_delete, show_public=Fal
   No attribution, no public toggle.  show_public adds a 'Public:' prefix
   so event owners/co-owners know their note is visible to others."""
   note_id = note['id']
-  raw_text = note.get('text', '')
+  # Esc() gives UTF-8 bytes, like the rest of the page, for the note
+  # text JSON gives as unicode
+  raw_text = Esc(note.get('text', ''))
   public_prefix = '<span style="color:#888;font-size:0.85em;font-style:italic">Public:</span> ' if show_public else ''
-  text_html = public_prefix + raw_text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('\n', '<br>')
-  escaped_raw = raw_text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;').replace('\n', '&#10;')
+  text_html = public_prefix + raw_text.replace('\n', '<br>')
+  escaped_raw = raw_text.replace('\n', '&#10;')
 
   can_edit_note = can_delete
   cursor = 'cursor:pointer' if can_edit_note else ''
