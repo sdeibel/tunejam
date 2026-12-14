@@ -92,6 +92,38 @@ def CacheDir(subdir=None):
     os.makedirs(path, exist_ok=True)
     return path
 
+def CacheFileUsable(fn, replaced_by_rename=False):
+    """Whether this process can read and write cache file fn, removing
+    one it can't (unless replaced_by_rename) so its writer can create it
+    afresh.  A web request writes apache:apache 660 files, which maint
+    (the hourly cron, a rebuild started over ssh) can't read or write
+    until the next fixperms.py makes them maint's; the cache directories
+    (maint:apache 2770) let either remove or rename over the other's.
+    replaced_by_rename: its writers rename a new file over it
+    (WriteFileAtomic, ConcatenatePDFFiles), so it is kept, still
+    servable, until then.  True for a missing file."""
+    if not os.path.exists(fn) or os.access(fn, os.R_OK | os.W_OK):
+        return True
+    if not replaced_by_rename:
+        try:
+            os.unlink(fn)
+        except FileNotFoundError:
+            pass
+    return False
+
+def OpenCacheLog(path, mode):
+    """open(path, mode) for a log in the cache, replacing a log this
+    process can't write (the other of maint and apache made it: see
+    CacheFileUsable) rather than failing"""
+    try:
+        return open(path, mode)
+    except PermissionError:
+        os.unlink(path)
+        return open(path, mode)
+
+# What BookLockPid gives for a lock file this process can't read
+kUnreadableLockPid = -1
+
 def BookLockFile(book_name):
     """The file that marks a book as being rebuilt: it holds 'lock-<pid>'
     of the process rebuilding it (see crontask.regenerate_books)"""
@@ -111,10 +143,15 @@ def BookPDFFile(book_name):
 def BookLockPid(book_name):
     """The pid of the live process rebuilding the book, or None when there
     is no lock file or the process that wrote it is gone (a rebuild cut off
-    partway leaves its lock file behind)"""
+    partway leaves its lock file behind).  kUnreadableLockPid for a lock
+    this process can't read (apache's, seen by maint before the next
+    fixperms.py makes it maint's): counted as held, since a live build
+    may hold it."""
     try:
         with OpenText(BookLockFile(book_name)) as f:
             txt = f.read()
+    except PermissionError:
+        return kUnreadableLockPid
     except IOError:
         return None
     if not txt.startswith('lock-'):
@@ -1039,9 +1076,9 @@ M:%(meter)s
     def _GetCacheFile(self, basename):
         
         dirname = CacheDir('tune')
-        
+
         fn = os.path.join(dirname, self.name+'-'+basename)
-        if not os.path.exists(fn):
+        if not CacheFileUsable(fn) or not os.path.exists(fn):
             return fn, False
         
         if not kUseCache:
@@ -1146,7 +1183,7 @@ class CTuneSet:
         
         fn = '-'.join([t.name for t in self.tunes]) + resource
         fn = os.path.join(dirname, fn)
-        if not os.path.exists(fn):
+        if not CacheFileUsable(fn) or not os.path.exists(fn):
             return fn, False
         if not kUseCache:
             return fn, False
@@ -1458,7 +1495,7 @@ class CSheetPage:
         
         fn = self.tunes[0].name + resource
         fn = os.path.join(dirname, fn)
-        if not os.path.exists(fn):
+        if not CacheFileUsable(fn) or not os.path.exists(fn):
             return fn, False
         if not kUseCache:
             return fn, False
@@ -1843,7 +1880,11 @@ class CBook:
         dirname = CacheDir('book')
         
         fn = os.path.join(dirname, self.name + book_type)
-        if not os.path.exists(fn):
+        # The PDF is replaced by rename (ConcatenatePDFFiles), so an
+        # unusable one is kept, servable, until its rebuild replaces it;
+        # the index pages are written in place
+        if not CacheFileUsable(fn, replaced_by_rename=(book_type == '.pdf')) \
+           or not os.path.exists(fn):
             return fn, False
         if not kUseCache:
             return fn, False
@@ -1852,7 +1893,8 @@ class CBook:
         # it was kept, which are rebuilt once
         if book_type == '.pdf':
             contents_file = self._ContentsFile(fn)
-            if not os.path.exists(contents_file):
+            if not CacheFileUsable(contents_file, replaced_by_rename=True) \
+               or not os.path.exists(contents_file):
                 return fn, False
             with OpenText(contents_file) as f:
                 saved = f.read()

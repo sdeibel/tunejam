@@ -84,15 +84,16 @@ def regenerate_books(force=False, log=True):
         if force or not up_to_date:
           if log:
             print("Regenerating book %s" % target)
-          try:
-            tunejam.generate_book_pdf(book, generate=True, force=force)
-            _remove_failed_marker(book.name)
-          except utils.CBookError as e:
-            # Keep the old PDF and go on to the other books
-            sys.stderr.write("Could not regenerate book %s: %s\n" % (book.name, e))
+          tunejam.generate_book_pdf(book, generate=True, force=force)
+          _remove_failed_marker(book.name)
         else:
           if log:
             print("Book %s was up to date" % target)
+      except (utils.CBookError, OSError) as e:
+        # Keep the old PDF and go on to the other books.  OSError: a
+        # cache file the other of maint and apache made that couldn't be
+        # replaced (see utils.CacheFileUsable), a full disk, ...
+        sys.stderr.write("Could not regenerate book %s: %s\n" % (book.name, e))
       finally:
         _remove_own_lock(book.name)
   finally:
@@ -176,7 +177,7 @@ def start_book_build(urls):
   argv = [sys.executable, script, '--build-books', '--'] + list(urls)
   utils.CacheDir()
   devnull = open(os.devnull, 'r+')
-  log = open(kBookBuildLog, 'a')
+  log = utils.OpenCacheLog(kBookBuildLog, 'a')
   try:
     subprocess.Popen(argv, stdin=devnull, stdout=devnull, stderr=log,
                      close_fds=True, preexec_fn=os.setsid)
@@ -208,7 +209,7 @@ def start_rebuild_process(force=True):
     argv.append('--force')
   utils.CacheDir()      # kRebuildLog's directory
   devnull = open(os.devnull, 'r+')
-  log = open(kRebuildLog, 'w')
+  log = utils.OpenCacheLog(kRebuildLog, 'w')
   try:
     subprocess.Popen(argv, stdin=devnull, stdout=devnull, stderr=log,
                      close_fds=True, preexec_fn=os.setsid)

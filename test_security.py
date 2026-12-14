@@ -2268,6 +2268,138 @@ class CPrintWaitsForBookTests(CWebTestBase):
     self.assertIs(kw['preexec_fn'], os.setsid)
 
 
+@unittest.skipIf(os.geteuid() == 0, 'root can read every file')
+class CCacheOfOtherUserTests(CWebTestBase):
+  """A web request writes apache:apache 660 cache files, which maint (the
+  hourly cron, a rebuild run over ssh) can't read or write until the next
+  fixperms.py.  Such a file (mode 000 here) is rebuilt or replaced, never
+  fatal: on 2026-12-14 one .pdf.tunes stopped Rebuild All Books, and the
+  books after it were never rebuilt."""
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    import crontask
+    self.fCrontask = crontask
+    self._Tune(name='goodreel', title='Good Reel')
+    self._Tune(name='otherjig', title='Other Jig', klass='jig', meter='6/8',
+               raw_notes='|"D"ABc def|\n')
+    with open(os.path.join(utils.kDatabaseDir, 'testbook.book'), 'w') as f:
+      f.write('Test Book\nTest Sets\n\nhttp://example.com\n--\n'
+              'goodreel otherjig\n')
+    self.fErr = io.StringIO()
+    self.fPatch.Set(sys, 'stderr', self.fErr)
+
+  def _Foreign(self, fn, data=None):
+    """Make fn a file this process can't read or write"""
+    if data is not None:
+      with open(fn, 'w') as f:
+        f.write(data)
+    os.chmod(fn, 0)
+
+  def _Regenerate(self, **kw):
+    return self.fCrontask.regenerate_books(log=False, **kw)
+
+  def _Readable(self, fn):
+    return os.access(fn, os.R_OK | os.W_OK)
+
+  def test_rebuild_goes_on_past_unreadable_tune_list(self):
+    self.assertTrue(self._Regenerate(force=True))
+    book_dir = os.path.join(utils.kCacheLoc, 'book')
+    names = ('all', 'all-by-section', 'all-by-time', 'flip', 'flip-by-time', 'testbook')
+    # The first book the rebuild does, so every other one would be skipped
+    self._Foreign(os.path.join(book_dir, 'all.pdf.tunes'))
+    before = dict((n, os.stat(os.path.join(book_dir, n + '.pdf')).st_ino) for n in names)
+    self.assertTrue(self._Regenerate(force=True))
+    self.assertEqual(self.fErr.getvalue(), '')
+    for name in names:
+      pdf = os.path.join(book_dir, name + '.pdf')
+      self.assertNotEqual(os.stat(pdf).st_ino, before[name], name)    # remade
+      self.assertTrue(self._Readable(pdf + '.tunes'), name)
+    self.assertEqual([fn for fn in os.listdir(utils.kCacheLoc) if fn.endswith('.lock')], [])
+
+  def test_unreadable_book_files_are_stale_and_kept(self):
+    book = utils.CBook('testbook')
+    target = book.GeneratePDF(generate=True)
+    self.assertTrue(book._GetCacheFile('.pdf')[1])
+    self._Foreign(target + '.tunes')
+    self.assertFalse(book._GetCacheFile('.pdf')[1])
+    # Kept: renamed over when the book is remade, servable until then
+    self.assertTrue(os.path.exists(target + '.tunes'))
+    self._Foreign(target)
+    self.assertFalse(book._GetCacheFile('.pdf')[1])
+    self.assertTrue(os.path.exists(target))
+    book.GeneratePDF(generate=True)
+    self.assertTrue(self._Readable(target))
+    self.assertTrue(utils.CBook('testbook')._GetCacheFile('.pdf')[1])
+
+  def test_unwritable_page_files_are_replaced(self):
+    # Tune renderings, set pages and index pages are written in place
+    book = utils.CBook('testbook')
+    target = book.GeneratePDF(generate=True)
+    foreign = []
+    for sub in ('tune', 'tuneset', 'book'):
+      for fn in os.listdir(os.path.join(utils.kCacheLoc, sub)):
+        path = os.path.join(utils.kCacheLoc, sub, fn)
+        if not path.startswith(target):
+          self._Foreign(path)
+          foreign.append(path)
+    self.assertTrue(any('-index-' in fn for fn in foreign), foreign)
+    self.assertTrue(any('/tune/' in fn for fn in foreign), foreign)
+    book.GeneratePDF(generate=True, force=True)
+    self.assertEqual(self.fErr.getvalue(), '')
+    for path in foreign:
+      self.assertTrue(not os.path.exists(path) or self._Readable(path), path)
+
+  def test_rebuild_reports_os_error_and_goes_on(self):
+    made = []
+    def generate(book, **kw):
+      if book.name == 'all':
+        raise PermissionError(13, 'Permission denied', '/x/all.pdf')
+      made.append(book.name)
+    self.fPatch.Set(tunejam, 'generate_book_pdf', generate)
+    self.assertTrue(self._Regenerate(force=True))
+    self.assertEqual(self.fErr.getvalue(),
+                     "Could not regenerate book all: [Errno 13] Permission denied: '/x/all.pdf'\n")
+    self.assertEqual(made, ['all-by-section', 'all-by-time', 'flip', 'flip-by-time', 'testbook'])
+    self.assertEqual([fn for fn in os.listdir(utils.kCacheLoc) if fn.endswith('.lock')], [])
+
+  def test_unreadable_lock_counts_as_held(self):
+    # apache's live build, as maint sees it: never taken over
+    self._Foreign(utils.BookLockFile('flip'), 'lock-%d' % os.getpid())
+    self.assertEqual(utils.BookLockPid('flip'), utils.kUnreadableLockPid)
+    self.assertFalse(self.fCrontask.take_book_lock('flip'))
+    self.assertTrue(self.fCrontask.books_being_rebuilt())
+    self.assertFalse(self._Regenerate(force=True))
+    self.assertTrue(os.path.exists(utils.BookLockFile('flip')))
+
+  def test_logs_of_other_user_are_replaced(self):
+    import subprocess
+    rebuild_log = os.path.join(utils.kCacheLoc, 'rebuild-books.log')
+    build_log = os.path.join(utils.kCacheLoc, 'book-builds.log')
+    self.fPatch.Set(self.fCrontask, 'kRebuildLog', rebuild_log)
+    self.fPatch.Set(self.fCrontask, 'kBookBuildLog', build_log)
+    self.fPatch.Set(subprocess, 'Popen', lambda argv, **kw: None)
+    for fn in (rebuild_log, build_log):
+      self._Foreign(fn, 'old\n')
+    self.fCrontask.start_rebuild_process(force=True)
+    self.fRealStartBookBuild(['flip'])
+    for fn in (rebuild_log, build_log):
+      self.assertTrue(self._Readable(fn), fn)
+
+  def test_failed_marker_of_other_user_is_replaced(self):
+    self._Foreign(utils.BookFailedFile('testbook'), 'old\n')
+    def fail(book, **kw):
+      raise utils.CBookError('gs failed')
+    self.fPatch.Set(tunejam, 'generate_book_pdf', fail)
+    self.fCrontask.build_books(['book/testbook'])
+    with open(utils.BookFailedFile('testbook')) as f:
+      self.assertEqual(f.read(), 'gs failed\n')
+    self._Foreign(utils.BookFailedFile('testbook'))
+    self.fPatch.Set(tunejam, 'generate_book_pdf', lambda book, **kw: None)
+    self.fCrontask.build_books(['book/testbook'])
+    self.assertFalse(os.path.exists(utils.BookFailedFile('testbook')))
+
+
 class CRedirectTests(CWebTestBase):
 
   def test_safe_local_path(self):
