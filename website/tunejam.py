@@ -13454,20 +13454,13 @@ def ajax_events_reorder():
   data = request.get_json(force=True)
   new_active = data.get('active', [])
   new_older = data.get('older', [])
-  # Validate: combined set must match existing events
-  all_events = utils.ReadEvents()
-  visible = [e for e in all_events if not e.private or CanViewEvent(e)]
-  existing = set(e.name for e in visible)
+  # Validate: combined set must match existing events.  Managing any event
+  # lets the caller see every private event too, so none are left out here
+  existing = set(e.name for e in utils.ReadEvents())
   submitted = set(new_active + new_older)
   if submitted != existing:
     return json.dumps({'ok': False, 'error': 'event mismatch'})
-  # Preserve any events the admin can't see in their current sections
   order = utils.ReadEventOrder()
-  hidden = set()
-  for section in ('active', 'older'):
-    for name in order.get(section, []):
-      if name not in existing:
-        hidden.add(name)
   order['active'] = new_active
   order['older'] = new_older
   utils.WriteEventOrder(order)
