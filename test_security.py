@@ -1430,6 +1430,29 @@ class CPrintUnknownNameTests(CWebTestBase):
     self.assertIn('This event is private.', resp.data)
 
 
+class CUnhandledExceptionLogTests(CWebTestBase):
+  """An unhandled exception in a request writes its traceback to stderr
+  (the Apache error log under CGI) and shows the client none of it"""
+
+  def test_traceback_to_stderr_not_client(self):
+    from StringIO import StringIO
+    err = StringIO()
+    self.fPatch.Set(sys, 'stderr', err)
+    self.fPatch.Set(tunejam.app, 'testing', False)
+    self.fPatch.Set(tunejam.app, 'debug', False)
+    def boom(*args, **kw):
+      raise utils.CDataError('Could not find book secret-marker')
+    self.fPatch.Set(tunejam, 'get_all_books', boom)
+    resp = self.fClient.get(u'/print')
+    self.assertEqual(resp.status_code, 500)
+    self.assertNotIn('secret-marker', resp.data)
+    self.assertNotIn('Traceback', resp.data)
+    logged = err.getvalue()
+    self.assertIn('tunejam: exception on GET /print', logged)
+    self.assertIn('Traceback', logged)
+    self.assertIn('CDataError: Could not find book secret-marker', logged)
+
+
 class CQuietBookRegenerationTests(CWebTestBase):
   """The hourly cron (crontask.py --quiet) mails whatever it prints, so a
   book regeneration must print only real problems"""

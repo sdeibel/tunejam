@@ -33,7 +33,28 @@ import utils
 
 from datetime import timedelta
 from flask import Flask, Response, request, send_file, make_response, redirect, session, jsonify, abort, g
-app = Flask(__name__)
+
+class CTuneJamFlask(Flask):
+  """Flask 0.10 logs an unhandled exception through a handler that writes
+  only when app.debug is set, so in production a 500 left no trace.
+  Write its traceback to stderr, the Apache error log under CGI (never
+  stdout, which is the response).  The client still gets the bare 500."""
+
+  def log_exception(self, exc_info):
+    import traceback
+    try:
+      where = '%s %s' % (request.method, request.path)
+      if isinstance(where, unicode):
+        where = where.encode('utf-8')
+    except Exception:
+      where = '(unknown request)'
+    tb = ''.join(traceback.format_exception(*exc_info))
+    if isinstance(tb, unicode):
+      tb = tb.encode('utf-8')
+    sys.stderr.write('tunejam: exception on %s\n%s' % (where, tb))
+    sys.stderr.flush()
+
+app = CTuneJamFlask(__name__)
 
 # The session cookie signing key.  It lives only on disk, in data/config,
 # never in the source: anyone holding it can forge an admin session.  It is
@@ -18181,5 +18202,8 @@ if __name__ == '__main__':
     host = '::'  # Dual-stack: accept both IPv4 and IPv6 (avoids Safari IPv6 timeout)
   else:
     host = 'music.cambridgeny.net'
+  # Requests here, as under CGI, must get CDataError from utils.error, not
+  # SystemExit, which no Flask handler catches or logs
+  utils.kCGI = True
   app.run(host=host, port=60080, use_reloader=use_reloader, threaded=True, extra_files=list(watch_files))
 
