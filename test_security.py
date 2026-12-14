@@ -2153,6 +2153,59 @@ class CDataFileModeTests(unittest.TestCase):
     self.assertTrue(os.path.exists(py))
     self.assertIn('%s is owned by' % py, '\n'.join(problems))
 
+  def _Pycache(self, parent):
+    """A __pycache__ in parent, writable by all, holding a compiled file,
+    another file and a link to a file outside.  Returns their paths."""
+    cache = os.path.join(parent, '__pycache__')
+    os.mkdir(cache)
+    os.chmod(cache, 0o777)
+    pyc = self._Write(os.path.join(cache, 'utils.cpython-311.pyc'), 0o600)
+    other = self._Write(os.path.join(cache, 'utils.cpython-311.pyc.123'),
+                        0o666)
+    link = os.path.join(cache, 'link.cpython-311.pyc')
+    os.symlink(self.fTarget, link)
+    return cache, pyc, other, link
+
+  def test_fixperms_makes_own_pycache_loadable_not_writable(self):
+    for parent in (self.fFix.SRC_DIR, self.fFix.WEBSITE_DIR):
+      cache, pyc, other, link = self._Pycache(parent)
+      fixer = self._Run()
+      self.assertEqual(self._Mode(cache), 0o755, parent)
+      self.assertEqual(self._Mode(pyc), 0o644, parent)
+      self.assertEqual(self._Mode(other), 0o644, parent)
+      self.assertTrue(os.path.islink(link))      # ours: reported, not followed
+      self.assertIn('%s: not a regular file' % link,
+                    '\n'.join(fixer.fProblems))
+      self.assertEqual(self._Mode(self.fTarget), 0o604)
+
+  def test_fixperms_removes_pycache_others_own(self):
+    other_uid = os.getuid() + 4321
+    for parent in (self.fFix.SRC_DIR, self.fFix.WEBSITE_DIR):
+      cache, pyc, other, link = self._Pycache(parent)
+      fixer = self.fFix.CFixer(dry_run=True, quiet=True)
+      self._Quiet(fixer.FixCodeDir, parent, other_uid)
+      self.assertIn('rm -r %s (owner %s)'
+                    % (cache, self.fFix._UserName(os.getuid())), fixer.fChanges)
+      self.assertTrue(os.path.exists(pyc))         # a dry run removes nothing
+      fixer = self.fFix.CFixer(quiet=True)
+      self._Quiet(fixer.FixCodeDir, parent, other_uid)
+      self.assertFalse(os.path.lexists(cache), parent)
+      self.assertEqual([p for p in fixer.fProblems if '__pycache__' in p], [])
+      self.assertTrue(os.path.exists(self.fTarget))
+      self.assertEqual(self._Mode(self.fTarget), 0o604)
+
+  def test_fixperms_removes_others_files_from_own_pycache(self):
+    cache, pyc, other, link = self._Pycache(self.fFix.WEBSITE_DIR)
+    os.mkdir(os.path.join(cache, 'sub'))
+    fixer = self.fFix.CFixer(quiet=True)
+    for name in sorted(os.listdir(cache)):
+      kept = self._Quiet(fixer._FixPycacheEntry, cache, cache, name,
+                         os.getuid() + 4321, True)
+      self.assertEqual(kept, name == 'sub', name)
+    self.assertEqual(os.listdir(cache), ['sub'])
+    self.assertIn('rm %s' % link, '\n'.join(fixer.fChanges))
+    self.assertEqual(self._Mode(self.fTarget), 0o604)
+
   def test_cron_runs_site_code_as_maint(self):
     with open(os.path.join(_src_dir, 'website', 'crontask.py')) as f:
       source = f.read()

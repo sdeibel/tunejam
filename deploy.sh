@@ -43,6 +43,10 @@ echo ""
 # that so maint owns, and can read, the files apache created.
 
 PYTHON=/home/maint/music/bin/python2.7
+# Root runs fixperms.py with the system Python, never maint's interpreter
+# (which maint could replace), isolated (-I: no environment, user
+# site-packages or script directory on sys.path) and writing no .pyc (-B)
+ROOT_PY=(/usr/bin/python3.11 -I -B)
 DATA_DIR="$(dirname "$SCRIPT_DIR")/data"
 if [ -d "$DATA_DIR/.git" ]; then
   if [ "$TEST_MODE" = true ]; then
@@ -50,7 +54,7 @@ if [ -d "$DATA_DIR/.git" ]; then
     echo "# backup ignored runtime files, git -C $DATA_DIR pull --rebase,"
     echo "# push the rebased commits, then restore"
   else
-    sudo -- "$PYTHON" -E -s -B "$SCRIPT_DIR/website/fixperms.py" --quiet
+    sudo -- "${ROOT_PY[@]}" "$SCRIPT_DIR/website/fixperms.py" --quiet
     echo "Pulling data repo changes..."
     DATA_BAK="$(data_preserve_backup "$DATA_DIR")"
     data_pull_keeping_edits "$DATA_DIR" "$SCRIPT_DIR/data-commit.sh" || true
@@ -90,13 +94,13 @@ fi
 
 # ── Fix permissions ───────────────────────────────────────────
 # As root, which also removes compiled Python apache could have written in
-# src/ or website/.  -E -s -B: no environment, user site-packages or .pyc
-# writes for root's Python.
+# src/ or website/ (beside the source or in __pycache__).  The dry run
+# needs no root.
 
 if [ "$TEST_MODE" = true ]; then
-  "$PYTHON" -E -s -B "$SCRIPT_DIR/website/fixperms.py" --test
+  "${ROOT_PY[@]}" "$SCRIPT_DIR/website/fixperms.py" --test
 else
-  sudo -- "$PYTHON" -E -s -B "$SCRIPT_DIR/website/fixperms.py"
+  sudo -- "${ROOT_PY[@]}" "$SCRIPT_DIR/website/fixperms.py"
 fi
 echo ""
 

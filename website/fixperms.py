@@ -25,7 +25,10 @@
 # as root here.  So .pyc files not owned by maint are removed (maint
 # recompiles them: deploy.sh, crontask.py), maint's are made 644 so the CGI
 # can load them, and write access for group and others is taken off
-# website/'s files and subdirectories.
+# website/'s files and subdirectories.  Python 3's __pycache__ directories
+# in src/ and website/ get the same rule: one not owned by maint is removed
+# with everything in it; in maint's (made 755), files not owned by maint
+# are removed and maint's .pyc files made 644.
 #
 # Symlinks and hard links are never followed: apache can create both in the
 # directories it writes to, and pointing one at a root-owned file would
@@ -36,8 +39,11 @@
 # left alone.  Each is reported on stderr.
 #
 # Run as root: the hourly cron job (/etc/cron.hourly/musicsite.sh) and
-# deploy.sh (through sudo).  --test prints what it would change without
-# changing anything, and needs no root; --quiet prints only problems.
+# deploy.sh (through sudo), both with the system's /usr/bin/python3.11 -I -B,
+# never maint's interpreter, which maint could change.  It imports only the
+# standard library and behaves the same under Python 2.7 and 3.  --test prints what it would change
+# without changing anything, and needs no root; --quiet prints only
+# problems.
 #
 # IMPORTANT: Update DATA_DIRS below whenever new writable data directories
 # are added to the application.
@@ -72,6 +78,11 @@ kWebsiteDirMode = 0o755
 # Compiled Python, which apache must be able to read but not write
 kCompiledMode = 0o644
 kCompiledExts = ('.pyc', '.pyo')
+
+# Python 3 keeps compiled code in __pycache__ beside the source; maint's
+# compileall (deploy.sh) creates it with mode 755
+kPycacheName = '__pycache__'
+kPycacheMode = 0o755
 
 # Directories under src/ that apache needs to write to.  website/cache is
 # the only part of src/ apache may write.
@@ -314,6 +325,9 @@ class CFixer(object):
     try:
       if st is None or stat.S_ISLNK(st.st_mode):
         return      # links are never followed; git may track some
+      if name == kPycacheName and stat.S_ISDIR(st.st_mode):
+        self._FixPycache(ref, name, fd, path, st, uid)
+        return
       compiled = (stat.S_ISREG(st.st_mode)
                   and os.path.splitext(name)[1] in kCompiledExts)
       if compiled and st.st_uid != uid:
@@ -330,6 +344,61 @@ class CFixer(object):
         self._SetMode(fd, path, st, stat.S_IMODE(st.st_mode) & ~0o022)
     except OSError as exc:
       self._Problem('could not fix %s: %s' % (path, exc))
+    finally:
+      self._Close(fd)
+
+  def _FixPycache(self, parent_ref, name, fd, path, st, uid):
+    """Python 3's compiled code directory path, open as fd: the same rule
+    as for .pyc files beside the source.  Owned by uid, it is made 755,
+    the files in it not owned by uid are removed and uid's made
+    readable; owned by anyone else, it is removed with its files."""
+    ref = self._Ref(fd, path)
+    owned = st.st_uid == uid
+    if not owned:
+      self._Change('rm -r %s (owner %s)' % (path, _UserName(st.st_uid)))
+    elif stat.S_IMODE(st.st_mode) != kPycacheMode:
+      self._SetMode(fd, path, st, kPycacheMode)
+    kept = False
+    for entry in sorted(os.listdir(ref)):
+      kept = self._FixPycacheEntry(ref, path, entry, uid, owned) or kept
+    if not owned and not self.fDryRun:
+      if kept:
+        self._Problem('could not remove %s: it holds other entries' % path)
+      else:
+        os.rmdir(os.path.join(parent_ref, name))
+
+  def _FixPycacheEntry(self, ref, dir_path, name, uid, owned_dir):
+    """Returns whether the entry was kept."""
+    path = os.path.join(dir_path, name)
+    try:
+      fd, st = self._Open(os.path.join(ref, name), False)
+    except OSError as exc:
+      self._Problem('skipped %s: %s' % (path, exc))
+      return True
+    try:
+      if st is None:
+        return False
+      if stat.S_ISDIR(st.st_mode):
+        self._Problem('skipped %s: a directory in %s' % (path, kPycacheName))
+        return True
+      if st.st_uid != uid or not owned_dir:
+        # unlink() never follows a link, so a link is removed, not its target
+        if owned_dir:
+          self._Change('rm %s (owner %s)' % (path, _UserName(st.st_uid)))
+        if not self.fDryRun:
+          os.unlink(os.path.join(ref, name))
+        return False
+      if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        self._Problem('skipped %s: not a regular file' % path)
+        return True
+      if os.path.splitext(name)[1] in kCompiledExts:
+        self._SetMode(fd, path, st, kCompiledMode)
+      elif st.st_mode & 0o022:
+        self._SetMode(fd, path, st, stat.S_IMODE(st.st_mode) & ~0o022)
+      return True
+    except OSError as exc:
+      self._Problem('could not fix %s: %s' % (path, exc))
+      return True
     finally:
       self._Close(fd)
 
@@ -385,6 +454,11 @@ def fix(log=True, dry_run=False):
   return fixer
 
 if __name__ == '__main__':
+  # On Python 3 a file name that isn't valid UTF-8 comes back from listdir()
+  # with surrogate escapes, which a UTF-8 stdout would refuse to print;
+  # print it escaped, as stderr already does (Python 2 prints the bytes)
+  if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(errors='backslashreplace')
   dry_run = '--test' in sys.argv
   if dry_run:
     print("# Permission changes:")
