@@ -59,9 +59,10 @@ os.system('./pip --trusted-host pypi.python.org install reportlab')
 
 # abcm2ps to convert ABC to EPS
 os.chdir(os.path.join(kBaseDir, 'src', 'platform'))
-os.system('tar xzf abcm2ps-8.11.0.tar.gz')
-os.chdir(os.path.join(kBaseDir, 'src', 'platform', 'abcm2ps-8.11.0'))
-os.system('./configure --prefix=%s' % kBaseDir)
+os.system('tar xzf abcm2ps-8.14.18.tar.gz')
+os.chdir(os.path.join(kBaseDir, 'src', 'platform', 'abcm2ps-v8.14.18'))
+# srcdir: configure's default needs GNU realpath; no pango, as before
+os.system('srcdir=. PKG_CONFIG=false ./configure --prefix=%s' % kBaseDir)
 os.system('make')
 os.system('make install')
 

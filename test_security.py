@@ -1981,6 +1981,44 @@ class CGhostscriptTests(unittest.TestCase):
     self.assertFalse(os.path.exists(os.path.join(self.fTmp, 'book', 'flip.pdf')))
 
 
+class CEPSBoxTests(unittest.TestCase):
+  """The installed abcm2ps makes an EPS the staff width plus 10px (1/96in)
+  each side wide, as 8.11 did: books scale the melody PNG to fit its box,
+  and the sheet page shows the sheet PNG at full width, so a page-wide EPS
+  (8.14 without utils._EPSPageArgs) would shrink the music."""
+
+  kABC = 'X:1\nT:t\nM:6/8\nL:1/8\nK:G\nGEE BEE|GEE BAG|\n'
+
+  def setUp(self):
+    self.fTmp = tempfile.mkdtemp(prefix='tunejam-eps-')
+    utils._gReportedSubjects.clear()
+
+  def tearDown(self):
+    shutil.rmtree(self.fTmp)
+    utils._gReportedSubjects.clear()
+
+  def _BoxWidth(self, width):
+    target = os.path.join(self.fTmp, 'notes.eps')
+    kwargs = {} if width is None else {'width': width}
+    self.assertEqual(utils.ABCToPostscript(self.kABC, eps=True, target=target, **kwargs), target)
+    with open(target) as f:
+      for line in f:
+        if line.startswith('%%BoundingBox:'):
+          return int(line.split()[3])
+    self.fail('no BoundingBox in the EPS')
+
+  def test_melody_eps_box(self):
+    # (3.75in * 96 + 20px) * 72/96
+    self.assertEqual(self._BoxWidth(None), 285)
+
+  def test_sheet_eps_box(self):
+    self.assertEqual(self._BoxWidth('7in'), 519)
+
+  def test_page_args(self):
+    self.assertEqual(utils._EPSPageArgs('3.75in'),
+                     ['--pagewidth', '3.958333in', '-m', '0.104167in'])
+
+
 class CRateLimitAndCGITests(CWebTestBase):
 
   def test_check_action_rate_per_user_and_global(self):

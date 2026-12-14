@@ -2304,6 +2304,18 @@ def ParseChords(chords):
         
     return parts
 
+def _EPSPageArgs(width):
+    """abcm2ps page and margin arguments for an EPS of staff width width
+    ('<inches>in').  abcm2ps 8.11 made an EPS the staff width wide, plus
+    10px (1/96in) each side, and ignored the page width and left margin.
+    8.14 makes it the page width less the margins wide, with the music at
+    the left margin: a page 20px wider than the staff and a 10px left
+    margin give it the same box and placement.  8.11 makes the same EPS
+    with or without these arguments."""
+    assert width.endswith('in'), width
+    inches = float(width[:-len('in')])
+    return ['--pagewidth', '%.6fin' % (inches + 20 / 96.0), '-m', '%.6fin' % (10 / 96.0)]
+
 def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None, subject=None):
     """Run abcm2ps on abc, writing target (or a temporary file), and return
     its path, or None if abcm2ps made nothing (reported on stderr once per
@@ -2325,7 +2337,7 @@ def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None, subject=
     elif eps:
         if width is None:
             width = '3.75in'
-        mode_args = ['-E', '-m', '0', '-w', width]
+        mode_args = ['-E'] + _EPSPageArgs(width) + ['-w', width]
         if target is None:
             target = os.path.splitext(fn)[0] + '.eps'
     else:
