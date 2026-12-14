@@ -2058,14 +2058,26 @@ def sets(spec=None, sid=None):
         pagetype = arg[len('pagetype='):].strip()
         if pagetype not in kPageTypes:
           pagetype = 'both'
-      elif arg.startswith('event='):
-        sid = arg[len('event='):].strip()
+      elif arg.startswith('event=') or arg.startswith('session='):
+        # session= is the name before sessions became events (caa8096);
+        # crawlers still request old links with it
+        sid = arg.split('=', 1)[1].strip()
         s = utils.CEvent(sid)
         s.ReadEvent()
         editor = CanEditEvent(s)
+      elif '=' in arg:
+        # Another option (save=1, or one no longer used), not a tune
+        continue
       elif arg:
         tunes.append(arg)
-    
+
+    # A tune that doesn't exist (an old link, a typo) is a 404, not a 500
+    # from CTune.ReadDatabase.  IsSafeName first: _GetSpecFile would log a
+    # request's junk name as an unsafe file name
+    for tune in tunes:
+      if not utils.IsSafeName(tune) or utils.CTune(tune)._GetSpecFile() is None:
+        abort(404)
+
     if tunes:
       
       import hashlib

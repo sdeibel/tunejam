@@ -1394,6 +1394,44 @@ class CPageTypeTests(CWebTestBase):
     self.assertNotIn('pagetype=x', resp.data)
 
 
+class CSetsSpecArgTests(CWebTestBase):
+  """/sets/<spec>: old session= links, other key=value options and tunes
+  that don't exist"""
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    self._Tune(name='sa1', title='Spec Arg Reel')
+    self._Event(name='sevt', title='Spec Jam')
+
+  def test_session_is_event(self):
+    resp = self.fClient.get('/sets/sa1&session=sevt')
+    self.assertEqual(resp.status_code, 200)
+    self.assertIn('Spec Arg Reel', resp.data)
+    self.assertIn('Set from Event', resp.data)
+    self.assertIn('Spec Jam', resp.data)
+
+  def test_session_print_gets_only_tunes(self):
+    calls = []
+    def create(name, title, subtitle, tunes):
+      calls.append(tunes)
+      return 'pdf'
+    self.fPatch.Set(tunejam, 'CreateTuneSetPDF', create)
+    resp = self.fClient.get('/sets/sa1&session=sevt&print=1')
+    self.assertEqual(resp.status_code, 200)
+    self.assertEqual(calls, [['sa1']])
+
+  def test_other_options_ignored(self):
+    resp = self.fClient.get('/sets/sa1&save=1&foo=bar')
+    self.assertEqual(resp.status_code, 200)
+    self.assertIn('Spec Arg Reel', resp.data)
+
+  def test_unknown_tune_is_404(self):
+    for path in ('/sets/the_wren&session=sevt&print=1', '/sets/sa1&nosuchtune',
+                 '/sets/sa1&no%20such', '/sets/sid/sevt/edit/sa1&nosuchtune'):
+      resp = self.fClient.get(path)
+      self.assertEqual(resp.status_code, 404, path)
+
+
 class CPrintUnknownNameTests(CWebTestBase):
   """/print/book/<name> and /print/event/<name> for a book or event that
   doesn't exist are a 404, not a 500"""
