@@ -10175,15 +10175,11 @@ document.addEventListener('audioPlayerStart', function() {
 
 @app.route('/sheet/print/<tunes>')
 def sheet_print(tunes):
-  import sheetbook
-  tunes = tunes.split('&')
   # Only tunes with a .spec and full sheet music (most have no .abc)
-  for name in tunes:
-    if not _HasSheetMusic(name):
-      abort(404)
-  book = sheetbook.CSheetBook(tunes)
-  pdf_file = book.GeneratePDF(include_index=len(tunes) > 1, generate=True)
-  return send_file(pdf_file, mimetype='application/pdf')
+  book = book_for_url('sheet/print/%s' % tunes)
+  if book is None:
+    abort(404)
+  return _serve_book(book)
 
 @app.route('/sheet/abc/<tune>')
 def sheet_abc(tune):
@@ -10209,29 +10205,66 @@ def sheet_abc(tune):
   
 @app.route('/sheet/all')
 def sheet_all():
+  return _serve_book(_sheet_all_book())
+
+def _sheet_all_book():
+  """The sheet music book of every local tune with full sheet music"""
   import sheetbook
   tunes = utils.GetTuneIndex(True)
-  
-  titles = []
-  sections = tunes.keys()
   all_tunes = set()
-  for section in sections:
+  for section in tunes:
     for title, tune in tunes[section]:
       all_tunes.add((title, tune))
-      
+
   tunes = []
   for title, tune in sorted(all_tunes):
+    # The index is cached in the process, so a tune may have gone since
+    # (ReadDatabase exits on a missing spec)
+    if not _HasSheetMusic(tune):
+      continue
     obj = utils.CTune(tune)
     obj.ReadDatabase()
-    notes = obj.ReadSheetMusic()
-    if not notes:
+    if obj.ReadSheetMusic():
+      tunes.append(tune)
+
+  return sheetbook.CSheetBook(tunes, "Sheet Music for Locally Written Tunes",
+                              "Cambridge NY", all_tunes=True)
+
+# Longer names don't fit in a file name with the cache's suffixes
+kMaxSheetBookName = 200
+
+def _sheet_book(names):
+  """The sheet music book /sheet/print/<a&b...> serves, or None unless
+  each tune has full sheet music"""
+  import sheetbook
+  if not names or not all(_HasSheetMusic(name) for name in names):
+    return None
+  book = sheetbook.CSheetBook(names)
+  if len(book.name) > kMaxSheetBookName:
+    return None
+  return book
+
+def get_sheet_books():
+  """The sheet music books the hourly cron keeps up to date: /sheet/all's,
+  unless no tune has sheet music, and each /sheet/print book with a cached
+  PDF (one never asked for isn't built).  A cached one whose tunes lost
+  their sheet music is skipped."""
+  books = [_sheet_all_book()]
+  # With no sheet music at all it has nothing to build (and would report
+  # that every hour); /sheet/all says so itself
+  if not books[0].pages:
+    del books[0]
+  try:
+    cached = sorted(os.listdir(utils.CacheDir('book')))
+  except OSError:
+    cached = []
+  for fn in cached:
+    if not fn.startswith('sheet-') or not fn.endswith('.pdf') or fn == 'sheet-all.pdf':
       continue
-    tunes.append(tune)
-    
-  book = sheetbook.CSheetBook(tunes, "Sheet Music for Locally Written Tunes", "Cambridge NY")
-    
-  pdf_file = book.GeneratePDF(include_index=len(tunes) > 1)
-  return send_file(pdf_file, mimetype='application/pdf')
+    book = _sheet_book(fn[len('sheet-'):-len('.pdf')].split('&'))
+    if book is not None:
+      books.append(book)
+  return books
 
 def get_all_books(metadata_only=True):
   """The printable books, with None between groups.  metadata_only books
@@ -10279,7 +10312,8 @@ kBookBuildRetrySeconds = 10 * 60
 
 def book_for_url(url):
   """The full book /print/<url> serves ('all', 'flip', 'book/<name>',
-  'event/<name>', ...), or None when there is no such book or event"""
+  'event/<name>', ...), or /<url> for a sheet music book ('sheet/all',
+  'sheet/print/<a&b...>'), or None when there is no such book"""
   import allbook
   import flipbook
   builtin = {
@@ -10291,6 +10325,11 @@ def book_for_url(url):
   }
   if url in builtin:
     return builtin[url]()
+  # The sheet music books, served by /sheet/all and /sheet/print/<a&b...>
+  if url == 'sheet/all':
+    return _sheet_all_book()
+  if url.startswith('sheet/print/'):
+    return _sheet_book(url[len('sheet/print/'):].split('&'))
   kind, _, name = url.partition('/')
   # CBook treats a name ending in .book as a path, and fails on a
   # missing book with a 500; ReadEvent leaves an unknown event blank
@@ -10335,6 +10374,9 @@ def _book_build_failed(book_name):
   return time.time() - when < kBookBuildRetrySeconds
 
 def _book_title(book):
+  # A sheet music book's subtitle is its place or the tune's author
+  if book.url.startswith('sheet/'):
+    return book.title.strip() or book.name
   return book.subtitle.strip() or book.title.strip() or book.name
 
 def _serve_book(book):

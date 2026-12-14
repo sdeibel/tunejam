@@ -68,6 +68,9 @@ def regenerate_books(force=False, log=True):
   # tell whether their PDF is stale nor make it (that gave blank PDFs)
   all_books = [book for book in tunejam.get_all_books(metadata_only=False)
                if book is not None]
+  # /sheet/all's and each /sheet/print book with a cached PDF, which
+  # their routes serve without checking (they don't build in a request)
+  all_books.extend(tunejam.get_sheet_books())
 
   # Take all lock files first, so /print shows every book as rebuilding.
   # A book another process took meanwhile (a build started from /print)
@@ -141,7 +144,7 @@ def build_books(urls):
   for url in urls:
     book = tunejam.book_for_url(url)
     if book is None:
-      sys.stderr.write("No book at /print/%s\n" % url)
+      sys.stderr.write("No book at %s\n" % url)
     elif take_book_lock(book.name):
       books.append((url, book))
   try:
@@ -230,8 +233,8 @@ if __name__ == '__main__':
   log = '--quiet' not in sys.argv
 
   if '--build-books' in sys.argv:
-    # Books /print found unbuilt (start_book_build): their /print URLs
-    # follow '--'
+    # Books /print or /sheet found unbuilt (start_book_build): their
+    # URLs (tunejam.book_for_url) follow '--'
     build_books(sys.argv[sys.argv.index('--') + 1:])
     sys.exit(0)
 

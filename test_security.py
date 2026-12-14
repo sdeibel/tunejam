@@ -1561,6 +1561,12 @@ class CSheetMusicPageTests(CWebTestBase):
       self.assertEqual(resp.status_code, 404, path)
 
   def test_sheet_music_is_served(self):
+    # Built by the detached build the first GET starts, then served
+    resp = self.fClient.get('/sheet/print/withsheet')
+    self.assertIn('is being built, please wait.', resp.get_data(as_text=True))
+    self.assertEqual(self.fBookBuilds, [['sheet/print/withsheet']])
+    import crontask
+    crontask.build_books(['sheet/print/withsheet'])
     resp = self.fClient.get('/sheet/print/withsheet')
     self.assertEqual(resp.status_code, 200)
     self.assertEqual(resp.mimetype, 'application/pdf')
@@ -2243,7 +2249,7 @@ class CPrintWaitsForBookTests(CWebTestBase):
     self.fPatch.Set(tunejam, 'generate_book_pdf', fail)
     self.fCrontask.build_books(['book/xmas', 'book/nosuch'])
     self.assertIn('could not build book xmas: gs failed', err.getvalue())
-    self.assertIn('No book at /print/book/nosuch', err.getvalue())
+    self.assertIn('No book at book/nosuch', err.getvalue())
     with open(utils.BookFailedFile('xmas')) as f:
       self.assertEqual(f.read(), 'gs failed\n')
     self.assertIsNone(utils.BookLockPid('xmas'))
@@ -2266,6 +2272,112 @@ class CPrintWaitsForBookTests(CWebTestBase):
     self.assertEqual(kw['stderr'].name, log_file)
     self.assertEqual(kw['stderr'].mode, 'a')
     self.assertIs(kw['preexec_fn'], os.setsid)
+
+
+class CSheetBookWaitsTests(CWebTestBase):
+  """/sheet/all and /sheet/print/<a&b...> serve their cached PDF, wait for
+  a detached build of a missing one instead of building in the request,
+  and the hourly cron remakes them when stale"""
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    import crontask
+    self.fCrontask = crontask
+    self.fSheetDir = os.path.join(self.fTmp, 'tunes')
+    os.mkdir(self.fSheetDir)
+    self.fPatch.Set(utils, 'kSheetMusicDir', self.fSheetDir)
+    for name, title in (('sheeta', 'Sheet A Reel'), ('sheetb', 'Sheet B Reel')):
+      self._Tune(name=name, title=title)
+      self._WriteSheet(name, title)
+    self._Tune(name='nosheet', title='No Sheet Reel')
+
+  def _WriteSheet(self, name, title):
+    with open(os.path.join(self.fSheetDir, name + '.abc'), 'w') as f:
+      f.write('X:1\nT:%s\nL:1/8\nM:4/4\nK:D\n|ABcd efga|\n' % title)
+
+  def _Made(self):
+    made = []
+    self.fPatch.Set(tunejam, 'generate_book_pdf',
+                    lambda book, **kw: made.append(book.name))
+    return made
+
+  def test_missing_pdf_waits_and_starts_one_build(self):
+    made = self._Made()
+    for path, url in (('/sheet/all', 'sheet/all'),
+                      ('/sheet/print/sheeta', 'sheet/print/sheeta'),
+                      ('/sheet/print/sheeta&sheetb', 'sheet/print/sheeta&sheetb')):
+      del self.fBookBuilds[:]
+      text = self.fClient.get(path).get_data(as_text=True)
+      self.assertIn('is being built, please wait.', text, path)
+      self.assertIn('http-equiv="refresh"', text, path)
+      self.assertEqual(self.fBookBuilds, [[url]], path)
+    self.assertIn('Sheet Music for Locally Written Tunes is being built',
+                  self.fClient.get('/sheet/all').get_data(as_text=True))
+    self.assertEqual(made, [])
+
+  def test_cached_pdf_is_served_even_when_stale(self):
+    # The request never checks or builds: the hourly cron remakes it
+    made = self._Made()
+    with open(utils.BookPDFFile('sheet-all'), 'wb') as f:
+      f.write(b'%PDF-1.4 sheet all\n')
+    resp = self.fClient.get('/sheet/all')
+    self.assertEqual(resp.mimetype, 'application/pdf')
+    self.assertEqual(resp.data, b'%PDF-1.4 sheet all\n')
+    self.assertEqual(self.fBookBuilds, [])
+    self.assertEqual(made, [])
+
+  def test_each_book_has_its_own_cache_file(self):
+    # A list of tunes once cached as sheet-all, replacing /sheet/all's
+    names = [tunejam.book_for_url(url).name for url in
+             ('sheet/all', 'sheet/print/sheeta', 'sheet/print/sheeta&sheetb')]
+    self.assertEqual(names, ['sheet-all', 'sheet-sheeta', 'sheet-sheeta&sheetb'])
+    book = tunejam.book_for_url('sheet/all')
+    self.assertEqual(book.AllTunes(), ['sheeta', 'sheetb'])
+    for url in ('sheet/print/nosheet', 'sheet/print/sheeta&', 'sheet/print/',
+                'sheet/print/' + '&'.join(['sheeta'] * 40)):
+      self.assertIsNone(tunejam.book_for_url(url), url)
+
+  def test_cron_remakes_stale_sheet_books(self):
+    # Built for real, as the detached build does
+    self.fCrontask.build_books(['sheet/all', 'sheet/print/sheeta'])
+    for name in ('sheet-all', 'sheet-sheeta'):
+      with open(utils.BookPDFFile(name), 'rb') as f:
+        self.assertTrue(f.read().startswith(b'%PDF'), name)
+    # A list of tunes no one asked for isn't built; one whose tunes lost
+    # their sheet music is left alone
+    with open(utils.BookPDFFile('sheet-nosheet'), 'wb') as f:
+      f.write(b'%PDF-1.4 old\n')
+    made = self._Made()
+    self.fCrontask.regenerate_books(log=False)
+    self.assertNotIn('sheet-all', made)
+    self.assertNotIn('sheet-sheeta', made)
+    self.assertFalse([name for name in made if name.startswith('sheet-')])
+    # An edited .abc, or a tune gaining sheet music, makes them stale
+    del made[:]
+    later = time.time() + 10
+    os.utime(os.path.join(self.fSheetDir, 'sheeta.abc'), (later, later))
+    self.fCrontask.regenerate_books(log=False)
+    self.assertIn('sheet-all', made)
+    self.assertIn('sheet-sheeta', made)
+    os.utime(os.path.join(self.fSheetDir, 'sheeta.abc'))
+    for name in ('sheet-all', 'sheet-sheeta'):
+      os.utime(utils.BookPDFFile(name), (later + 10, later + 10))
+    del made[:]
+    self._WriteSheet('nosheet', 'No Sheet Reel')
+    os.utime(os.path.join(self.fSheetDir, 'nosheet.abc'), (later, later))
+    self.fCrontask.regenerate_books(log=False)
+    self.assertIn('sheet-all', made)    # its tune list changed
+    self.assertIn('sheet-nosheet', made)
+    self.assertNotIn('sheet-sheeta', made)
+
+  def test_cron_is_quiet(self):
+    from io import StringIO
+    out, err = StringIO(), StringIO()
+    self.fPatch.Set(sys, 'stdout', out)
+    self.fPatch.Set(sys, 'stderr', err)
+    self._Made()
+    self.fCrontask.regenerate_books(log=False)
+    self.assertEqual((out.getvalue(), err.getvalue()), ('', ''))
 
 
 @unittest.skipIf(os.geteuid() == 0, 'root can read every file')
