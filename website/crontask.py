@@ -77,6 +77,9 @@ def regenerate_books(force=False, log=True):
   # is left to it.
   utils.CacheDir()      # a fresh checkout has no website/cache yet
   all_books = [book for book in all_books if take_book_lock(book.name)]
+  # Files a killed build or request left half-written, even when no book
+  # needs remaking (a build does this too)
+  utils.RemoveLeftoverCacheFiles()
 
   # Regenerate all books as needed; each lock file is removed when its
   # book is done, and all of them if something unexpected stops the run

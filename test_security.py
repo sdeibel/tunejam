@@ -1588,6 +1588,51 @@ class CSheetMusicPageTests(CWebTestBase):
       obj.raw_notes = notes
       self.assertEqual(obj.HasMelody(), expected, repr(notes))
 
+  def test_tune_files_are_replaced_whole(self):
+    # A book build in another process may be reading a tune's cached
+    # files while this one remakes them: each new file is written aside
+    # and renamed over the old, which a reader that has it open keeps
+    obj = utils.CTune('withsheet')
+    makers = (obj.MakeNotesSVGFile, obj.MakeNotesEPSFile, obj.MakeNotesPNGFile,
+              obj.MakeSheetMusicEPSFile, obj.MakeSheetMusicPNGFile,
+              obj.MakeSheetMusicPDFFile)
+    paths = [make() for make in makers]
+    held = []
+    for path in paths:
+      self.assertTrue(path and os.path.getsize(path) > 0, path)
+      f = open(path, 'rb')
+      self.addCleanup(f.close)
+      held.append((path, f, os.stat(path).st_ino, os.path.getsize(path)))
+      os.utime(path, (1000, 1000))     # older than the .spec: stale
+    self.assertEqual([make() for make in makers], paths)
+    for path, f, ino, size in held:
+      self.assertNotEqual(os.stat(path).st_ino, ino, path)
+      self.assertEqual(len(f.read()), size, path)
+      self.assertGreater(os.path.getmtime(path), 1000, path)
+    tune_dir = os.path.join(utils.kCacheLoc, 'tune')
+    self.assertEqual([fn for fn in os.listdir(tune_dir) if '.tmp' in fn], [])
+
+  def test_failed_tune_file_leaves_nothing_aside(self):
+    obj = utils.CTune('withsheet')
+    from io import StringIO
+    err = StringIO()
+    self.fPatch.Set(sys, 'stderr', err)
+    self.fPatch.Set(utils, '_gReportedSubjects', set())
+    def failing_gs(args):
+      # Fails partway, leaving what it wrote
+      for arg in args:
+        if arg.startswith('-sOutputFile='):
+          with open(arg[len('-sOutputFile='):], 'w') as f:
+            f.write('partial')
+      return 1, 'Error: no\n'
+    self.fPatch.Set(utils, '_RunGhostscript', failing_gs)
+    self.assertIsNone(obj.MakeSheetMusicPDFFile())
+    self.assertIsNone(obj.MakeNotesPNGFile())
+    self.assertEqual(err.getvalue(), 'tune withsheet: gs failed: Error: no\n')
+    tune_dir = os.path.join(utils.kCacheLoc, 'tune')
+    self.assertEqual([fn for fn in os.listdir(tune_dir) if '.tmp' in fn
+                      or fn.endswith(('.png', '.pdf'))], [])
+
   def test_tune_without_sheet_music_makes_no_files(self):
     obj = utils.CTune('nosheet')
     self.assertIsNone(obj.MakeSheetMusicPDFFile())
@@ -1886,23 +1931,18 @@ class CBookStalenessTests(CWebTestBase):
     self.assertFalse(flipbook.CFlipBook()._GetCacheFile('.pdf')[1])
 
   def test_new_abcm2ps_makes_renderings_stale(self):
-    # A new abcm2ps binary remakes tune, set and book renderings made with
-    # the old one, though no .spec or .abc changed
+    # A new abcm2ps binary remakes tune and book renderings made with
+    # the old one, though no .spec or .abc changed (book pages aren't
+    # cached: see utils.kBookPagePrefix)
     book = utils.CBook('testbook')
     target = book.GeneratePDF(generate=True)
     tune = utils.CTune('goodreel')
     tune_target = tune.MakeNotesEPSFile()
-    tune_set = book.pages[0]
-    set_target = tune_set._GetCacheFile('.pdf')[0]
-    if not os.path.exists(set_target):
-      with open(set_target, 'w') as f:
-        f.write('set')
     def up_to_date():
       return (tune._GetCacheFile('notes.eps')[1],
-              tune_set._GetCacheFile('.pdf')[1],
               utils.CBook('testbook')._GetCacheFile('.pdf')[1])
     self.assertTrue(os.path.exists(tune_target))
-    self.assertEqual(up_to_date(), (True, True, True))
+    self.assertEqual(up_to_date(), (True, True))
     fake = os.path.join(self.fTmp, 'abcm2ps')
     with open(fake, 'w') as f:
       f.write('new')
@@ -1910,9 +1950,9 @@ class CBookStalenessTests(CWebTestBase):
     # An older binary changes nothing
     when = os.stat(target).st_mtime
     os.utime(fake, (when - 100, when - 100))
-    self.assertEqual(up_to_date(), (True, True, True))
+    self.assertEqual(up_to_date(), (True, True))
     os.utime(fake, (when + 100, when + 100))
-    self.assertEqual(up_to_date(), (False, False, False))
+    self.assertEqual(up_to_date(), (False, False))
 
   def test_pdf_without_tune_list_is_stale(self):
     # As every PDF made before the list was kept: rebuilt once
@@ -1920,6 +1960,77 @@ class CBookStalenessTests(CWebTestBase):
     target = book.GeneratePDF(generate=True)
     os.remove(target + '.tunes')
     self.assertFalse(book._GetCacheFile('.pdf')[1])
+
+  def _PageFiles(self):
+    return sorted(os.listdir(os.path.join(utils.kCacheLoc, 'tuneset')))
+
+  def test_books_sharing_a_set_keep_their_own_pages(self):
+    # Two books with the same set, built at once (here, the second while
+    # gs joins the first), each join their own pages, not the other's
+    with open(os.path.join(utils.kDatabaseDir, 'otherbook.book'), 'w') as f:
+      f.write('Other Book\nOther Sets\n\nhttp://example.org\n--\n'
+              'goodreel otherjig\n')
+    real_join = utils.ConcatenatePDFFiles
+    joined = {}
+    def join(files, target):
+      if 'testbook' not in joined:
+        joined['testbook'] = [self._Read(fn) for fn in files]
+        joined['otherbook'] = utils.CBook('otherbook').GeneratePDF(force=True)
+        self.assertEqual([self._Read(fn) for fn in files], joined['testbook'])
+      real_join(files, target)
+    self.fPatch.Set(utils, 'ConcatenatePDFFiles', join)
+    target = utils.CBook('testbook').GeneratePDF(force=True)
+    texts = self._PDFTexts(target)
+    self.assertIn('Test Book', texts)
+    self.assertNotIn('Other Book', texts)
+    self.assertIn('Other Book', self._PDFTexts(joined['otherbook']))
+    self.assertEqual(self._PageFiles(), [])
+
+  def _PDFTexts(self, pdf):
+    status, output = utils._RunGhostscript(['-sDEVICE=txtwrite', '-o', '-', pdf])
+    self.assertEqual(status, 0, output)
+    return output
+
+  def test_failed_join_removes_the_pages(self):
+    target = utils.CBook('testbook').GeneratePDF(generate=True)
+    old = self._Read(target)
+    self.fPatch.Set(utils, '_RunGhostscript', lambda args: (1, 'Error: no\n'))
+    with self.assertRaises(utils.CBookError):
+      utils.CBook('testbook').GeneratePDF(force=True)
+    self.assertEqual(self._Read(target), old)
+    self.assertEqual(self._PageFiles(), [])
+
+  def test_leftover_pages_are_removed_by_the_next_build(self):
+    import subprocess
+    tuneset_dir = utils.CacheDir('tuneset')
+    proc = subprocess.Popen(['true'])
+    proc.wait()
+    gone = 'page-%d-0a0a0a0a-1.pdf' % proc.pid
+    live = 'page-%d-0b0b0b0b-1.pdf' % os.getpid()
+    stale = 'page-%d-0c0c0c0c-1.pdf' % os.getpid()
+    shared = 'goodreel-goodreel-goodreel.pdf'
+    for fn in (gone, live, stale, shared):
+      with open(os.path.join(tuneset_dir, fn), 'w') as f:
+        f.write('page')
+    when = time.time() - utils.kBookPageMaxAge - 60
+    os.utime(os.path.join(tuneset_dir, stale), (when, when))
+    # Tune files written aside (utils.CacheAsideName), abcm2ps's numbered
+    # form among them
+    tune_dir = utils.CacheDir('tune')
+    tune_gone = ['goodreel-notes.%d-0d0d0d0d.tmp.eps' % proc.pid,
+                 'goodreel-notes.%d-0e0e0e0e.tmp001.eps' % proc.pid]
+    tune_live = 'goodreel-notes.%d-0f0f0f0f.tmp.png' % os.getpid()
+    for fn in tune_gone + [tune_live]:
+      with open(os.path.join(tune_dir, fn), 'w') as f:
+        f.write('part')
+    utils.CBook('testbook').GeneratePDF(force=True)
+    # Only what a live build may still be writing is kept
+    self.assertEqual(self._PageFiles(), [live])
+    self.assertEqual([fn for fn in os.listdir(tune_dir) if '.tmp' in fn], [tune_live])
+    # The hourly run removes them too, when no book needs remaking
+    os.utime(os.path.join(tune_dir, tune_live), (when, when))
+    self.fCrontask.regenerate_books(log=False)
+    self.assertEqual([fn for fn in os.listdir(tune_dir) if '.tmp' in fn], [])
 
 
 class CReportlabMarkupTests(CWebTestBase):
@@ -1961,6 +2072,7 @@ class CReportlabMarkupTests(CWebTestBase):
     tuneset = utils.CTuneSet(['evilreel'], 'Header ' + self.kPayload,
                              'Footer ' + self.kPayload)
     fn = tuneset.MakeCardPDF(page_num=1, show_type=True)
+    self.addCleanup(utils.RemoveBookPages, [fn])
     self.assertTrue(os.path.getsize(fn) > 0)
     self.assertFalse('_gMarkupEvaled' in utils.__dict__, 'reportlab evaluated the markup')
     self.assertIn(self.fTitle + ' - Reel - D Major', self.fTexts)
@@ -2650,6 +2762,8 @@ class CGhostscriptTests(unittest.TestCase):
     self.assertEqual(err, 'tune slow: abcm2ps failed: Error: slow-abcm2ps ran over 1 '
                           'seconds and was stopped\n')
     self.assertFalse(os.path.exists(target))
+    # Nor the partial file it wrote aside (utils.CacheAsideName)
+    self.assertEqual([fn for fn in os.listdir(self.fTmp) if fn.startswith('notes')], [])
 
   def test_hung_gs_fails_the_book_and_keeps_old_target(self):
     # So the build ends, crontask reports it and the book's lock goes

@@ -160,16 +160,91 @@ def BookLockPid(book_name):
         pid = int(txt[len('lock-'):].strip())
     except ValueError:
         return None
-    if pid <= 0:
+    if pid <= 0 or not _PidAlive(pid):
         return None
+    return pid
+
+def _PidAlive(pid):
+    """Whether process pid is running"""
     try:
         os.kill(pid, 0)
     except OSError as exc:
         # EPERM: alive, but another user's (apache's rebuild seen by maint's cron)
-        if exc.errno == errno.EPERM:
-            return pid
-        return None
-    return pid
+        return exc.errno == errno.EPERM
+    return True
+
+# A book's pages are written to files of their own, named for the process
+# making them (page-<pid>-<random>-<n>.pdf in the tuneset cache), joined
+# into the book and then removed.  A shared name (the page's tunes) let
+# two books with the same tune set (flip and flip-by-time, session books)
+# built at once by different processes rewrite each other's page while
+# gs joined it.
+kBookPagePrefix = 'page-'
+# A page file older than this is a leftover even if its pid is alive
+# again (reused): no build takes this long (see kToolTimeoutSeconds)
+kBookPageMaxAge = 24 * 60 * 60
+
+def NewBookPagePaths(count):
+    """count unused page file names for one book build: see
+    kBookPagePrefix.  The caller removes them (RemoveBookPages)."""
+    dirname = CacheDir('tuneset')
+    token = '%d-%s' % (os.getpid(), os.urandom(4).hex())
+    return [os.path.join(dirname, '%s%s-%d.pdf' % (kBookPagePrefix, token, i + 1))
+            for i in range(count)]
+
+def RemoveBookPages(paths):
+    """Remove the page files a book build made (those of paths that exist)"""
+    for path in paths:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+def CacheAsideName(target):
+    """The name to write a new target under before renaming it over
+    target, for a cache file other processes may read meanwhile (a tune's
+    EPS, PNG or sheet PDF, which any book build may be joining):
+    <name>.<pid>-<random>.tmp<ext>, keeping the extension, which abcm2ps
+    and gs go by.  RemoveLeftoverCacheFiles removes one a killed process
+    left."""
+    root, ext = os.path.splitext(target)
+    return '%s.%d-%s.tmp%s' % (root, os.getpid(), os.urandom(4).hex(), ext)
+
+import re as _re
+# CacheAsideName's names, with abcm2ps's numbered form (name001.ext)
+_kAsideNameRE = _re.compile(r'\.(\d+)-[0-9a-f]{8}\.tmp(?:001)?(?:\.\w+)?$')
+
+def RemoveLeftoverCacheFiles():
+    """Remove the files a killed build (or a machine that went down) left
+    in the cache: book pages (kBookPagePrefix) and files written aside
+    (CacheAsideName) of a process that is gone, or older than
+    kBookPageMaxAge.  Also removes the book pages of the old shared
+    naming (<tune>-<tune>-<tune>.pdf), which nothing reads now.  Either
+    of maint and apache can remove the other's files (the cache
+    directories are maint:apache 2770)."""
+    now = time.time()
+    for subdir in ('tuneset', 'tune'):
+        dirname = CacheDir(subdir)
+        for fn in os.listdir(dirname):
+            path = os.path.join(dirname, fn)
+            pid = None
+            if subdir == 'tuneset' and fn.startswith(kBookPagePrefix):
+                pid = fn[len(kBookPagePrefix):].split('-', 1)[0]
+            elif _kAsideNameRE.search(fn):
+                pid = _kAsideNameRE.search(fn).group(1)
+            elif not (subdir == 'tuneset' and fn.endswith('.pdf')):
+                continue
+            if pid is not None:
+                try:
+                    age = now - os.path.getmtime(path)
+                    if _PidAlive(int(pid)) and age < kBookPageMaxAge:
+                        continue
+                except (ValueError, FileNotFoundError):
+                    continue
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
 
 kSections = [
     ('reel', 'Reels', 'Reel'),
@@ -747,18 +822,28 @@ M:%(meter)s
 
     def _EPSToPNG(self, eps_file, png_file, density):
         """Render eps_file to png_file with gs; returns png_file, or None
-        (reported on stderr) if gs fails, leaving no partial PNG behind"""
-        status, output = _RunGhostscript(['-sDEVICE=pngmono', '-r%i' % density, '-dEPSCrop',
-                                          '-sOutputFile=' + png_file, eps_file])
-        if status != 0 or not os.path.exists(png_file):
-            ReportToolFailure(self._Subject(), 'gs', output)
-            if os.path.exists(png_file):
-                os.remove(png_file)
-            return None
+        (reported on stderr) if gs fails, leaving no partial PNG behind.
+        gs writes aside (CacheAsideName), renamed over png_file, since a
+        book build in another process may be reading png_file."""
+        aside = CacheAsideName(png_file)
+        try:
+            status, output = _RunGhostscript(['-sDEVICE=pngmono', '-r%i' % density, '-dEPSCrop',
+                                              '-sOutputFile=' + aside, eps_file])
+            if status != 0 or not os.path.exists(aside):
+                ReportToolFailure(self._Subject(), 'gs', output)
+                if os.path.exists(png_file):
+                    os.remove(png_file)
+                return None
+            os.rename(aside, png_file)
+        finally:
+            if os.path.exists(aside):
+                os.remove(aside)
         return png_file
 
     def MakeSheetMusicPDFFile(self):
-        """Generate a paginated PDF of the full sheet music, with US letter pages"""
+        """Generate a paginated PDF of the full sheet music, with US letter
+        pages.  gs writes it aside (CacheAsideName), renamed into place,
+        since a sheet book build in another process may be joining it."""
 
         try:
             self.ReadDatabase()
@@ -777,17 +862,21 @@ M:%(meter)s
         if ps_file is None:
             return None
 
+        aside = CacheAsideName(pdf_file)
         try:
             status, output = _RunGhostscript(['-sDEVICE=pdfwrite', '-sPAPERSIZE=letter',
                                               '-dFIXEDMEDIA', '-dPDFFitPage',
-                                              '-sOutputFile=' + pdf_file, ps_file])
+                                              '-sOutputFile=' + aside, ps_file])
+            if status != 0 or not os.path.exists(aside):
+                ReportToolFailure(self._Subject(), 'gs', output)
+                if os.path.exists(pdf_file):
+                    os.remove(pdf_file)
+                return None
+            os.rename(aside, pdf_file)
         finally:
             os.remove(ps_file)
-        if status != 0 or not os.path.exists(pdf_file):
-            ReportToolFailure(self._Subject(), 'gs', output)
-            if os.path.exists(pdf_file):
-                os.remove(pdf_file)
-            return None
+            if os.path.exists(aside):
+                os.remove(aside)
 
         return pdf_file
         
@@ -1177,26 +1266,6 @@ class CTuneSet:
     
         return ''.join(parts)
 
-    def _GetCacheFile(self, resource):
-        
-        dirname = CacheDir('tuneset')
-        
-        fn = '-'.join([t.name for t in self.tunes]) + resource
-        fn = os.path.join(dirname, fn)
-        if not CacheFileUsable(fn) or not os.path.exists(fn):
-            return fn, False
-        if not kUseCache:
-            return fn, False
-        if IsRendererNewer(fn):
-            return fn, False
-        
-        for tune in self.tunes:
-            spec_file = tune._GetSpecFile()
-            if IsFileNewer(spec_file, fn):
-                return fn, False
-        
-        return fn, not kDebugBookGeneration
-            
     def __SetType(self):
         stype = self.type
         if self.setnum:
@@ -1274,14 +1343,15 @@ class CTuneSet:
             
         return ''.join(parts)
 
-    def MakeCardPDF(self, page_num=None, show_type=False):
-                
-        filename, up_to_date = self._GetCacheFile(resource='.pdf')
-        # Does not work to cache pages since header/footer vary by book and
-        # some books share pages w/ same three tunes in same order
-        #if up_to_date:
-            #return filename
-        
+    def MakeCardPDF(self, page_num=None, show_type=False, filename=None):
+        """Write the page to filename, by default a new page file
+        (NewBookPagePaths) that the caller removes, and return its name.
+        Pages aren't cached: the header and footer vary by book, and
+        books share pages with the same tunes (see kBookPagePrefix)."""
+
+        if filename is None:
+            filename = NewBookPagePaths(1)[0]
+
         # Set up
         from reportlab.pdfgen.canvas import Canvas
         from reportlab.lib.pagesizes import letter
@@ -1585,7 +1655,9 @@ class CSheetPage:
             
         return ''.join(parts)
 
-    def MakeCardPDF(self, page_num=None, show_type=False):
+    def MakeCardPDF(self, page_num=None, show_type=False, filename=None):
+        """The tune's cached sheet music PDF (filename is unused: the
+        page is the same in every book, so it is cached)"""
 
         tune = self.tunes[0]
         return tune.MakeSheetMusicPDFFile()
@@ -1712,15 +1784,23 @@ class CBook:
         if not self.pages:
             raise CBookError("Book %s has no pages to print" % self.name)
 
-        pages = []
-        for i, page in enumerate(self.pages):
-            pdf = page.MakeCardPDF(i+1, show_type=type_in_header)
-            pages.append(pdf)
+        # Pages go to files of this build's own, removed once joined
+        # (see kBookPagePrefix), and those an earlier build left go now
+        RemoveLeftoverCacheFiles()
+        page_files = NewBookPagePaths(len(self.pages))
+        try:
+            pages = []
+            for i, page in enumerate(self.pages):
+                pdf = page.MakeCardPDF(i+1, show_type=type_in_header,
+                                       filename=page_files[i])
+                pages.append(pdf)
 
-        if include_index:
-            pages.extend(self.GeneratePDFIndex())
+            if include_index:
+                pages.extend(self.GeneratePDFIndex())
 
-        ConcatenatePDFFiles(pages, target)
+            ConcatenatePDFFiles(pages, target)
+        finally:
+            RemoveBookPages(page_files)
         # Only once the PDF is made: without the list it counts as stale
         WriteFileAtomic(self._ContentsFile(target), self._Contents())
         return target
@@ -2382,7 +2462,9 @@ def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None, subject=
     its path, or None if abcm2ps made nothing (reported on stderr once per
     subject, as ReportToolFailure says).  abcm2ps exits 1 for errors it
     works around, such as a bad character, while still writing its output:
-    those count as success, as they always have."""
+    those count as success, as they always have.  abcm2ps writes a file
+    aside (CacheAsideName) renamed over target, so another process's book
+    build never reads a half-written one."""
 
     f, fn = tempfile.mkstemp(suffix='.abc')
     f = io.open(f, 'w', encoding='utf-8', newline='\n')
@@ -2406,29 +2488,28 @@ def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None, subject=
         if target is None:
             target = os.path.splitext(fn)[0] + '.ps'
 
-    if os.path.exists(target):
-        os.unlink(target)
-
-    status, output = _RunTool([kExecutable, fn] + mode_args + ['-O', target])
-
-    if status == kToolTimedOut:
-        # What it wrote before it was stopped is partial
-        for partial in (target, _ABCNumberedOutput(target, svg, eps)):
+    aside = CacheAsideName(target)
+    numbered = _ABCNumberedOutput(aside, svg, eps)
+    try:
+        status, output = _RunTool([kExecutable, fn] + mode_args + ['-O', aside])
+        # When abcm2ps numbers its output it writes name001.ext instead.
+        # What it wrote before a timeout stopped it is partial (and the
+        # finally removes it).
+        wrote = None
+        if status != kToolTimedOut:
+            wrote = next((w for w in (aside, numbered) if os.path.exists(w)), None)
+        if wrote is None:
+            # As before: a failure leaves no out of date target
+            if os.path.exists(target):
+                os.remove(target)
+            ReportToolFailure(subject or target, 'abcm2ps', output)
+            return None
+        os.rename(wrote, target)
+    finally:
+        os.remove(fn)
+        for partial in (aside, numbered):
             if os.path.exists(partial):
                 os.remove(partial)
-    elif not os.path.exists(target):
-        wrote_to = _ABCNumberedOutput(target, svg, eps)
-        if os.path.exists(wrote_to):
-            # Another process may do this at the same time
-            try:
-                os.rename(wrote_to, target)
-            except:
-                assert os.path.exists(target)
-        
-    os.remove(fn)
-    if not os.path.exists(target):
-        ReportToolFailure(subject or target, 'abcm2ps', output)
-        return None
     return target
 
 def _ABCNumberedOutput(target, svg, eps):
