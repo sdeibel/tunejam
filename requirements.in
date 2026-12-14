@@ -1,0 +1,18 @@
+# Top-level packages for the Python 3.11 site venvs (music/py3 on the Mac,
+# /home/maint/music/py3 on the server).  requirements.txt is compiled from
+# this file with hashes, wheels only, for macOS arm64 and Linux x86_64
+# (manylinux_2_28), so the server needs no compiler:
+#
+#   uv pip compile requirements.in -o requirements.txt --generate-hashes \
+#       --python-version 3.11 --only-binary :all: --universal
+#
+# Install with:  pip install --require-hashes --only-binary :all: -r requirements.txt
+Flask
+Werkzeug
+Jinja2
+itsdangerous
+click
+MarkupSafe
+# Capped below 5 until the Python 3 port is checked against a reportlab 5.
+reportlab>=4,<5
+Pillow>=11
