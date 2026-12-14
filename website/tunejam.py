@@ -1761,22 +1761,29 @@ def clear_cache(cache_type):
 
 @app.route(kAdminRoute + '/rebuild-books', methods=['POST'])
 def rebuild_books():
-  import threading
   import crontask
 
   editor = HasCapability(kCapManageCache)
   if not editor:
     return redirect('/authorize' + kAdminRoute, code=303)
 
-  # log=False: under CGI, stdout is the response
-  thread = threading.Thread(target=crontask.regenerate_books, kwargs={'log': False})
-  thread.daemon = True
-  thread.start()
+  if crontask.books_being_rebuilt():
+    msg = ("The books are already being rebuilt. "
+           "The Print page shows which are not ready yet.")
+  else:
+    # A separate process, not a thread: under CGI this process exits
+    # once the response is written, and would cut the rebuild off
+    log_file = crontask.start_rebuild_process(force=True)
+    LogNotification('admin', 'Rebuild of all books started by %s' % (GetUserEmail() or 'anonymous'))
+    msg = ("All books are being regenerated in the background. "
+           "This may take several minutes; the Print page shows which "
+           "are not ready yet. Problems are written to %s." % Esc(log_file))
 
   parts = [
     CH("Rebuilding Books", 2),
-    CParagraph("All books are being regenerated in the background. "
-               "This may take several minutes."),
+    CParagraph(msg),
+    CBreak(),
+    CText("Go to the Print page", href='/print'),
     CBreak(),
     CText("Return to Admin page", href=kAdminRoute),
     CBreak(2),
@@ -10262,7 +10269,9 @@ def doprint(format=None, bookname=None):
       if book is None:
         parts.append(CBreak())
         continue
-      if os.path.exists(os.path.join(utils.kCacheLoc, book.name+'.lock')):
+      # Not just the lock file: one left by a rebuild cut off partway
+      # would show the book as rebuilding until the next rebuild
+      if utils.BookLockPid(book.name) is not None:
         url = None
         title = book.subtitle + ' - temporarily unavailable - rebuilding '
         img = CImage(src='/image/rebuilding.gif')

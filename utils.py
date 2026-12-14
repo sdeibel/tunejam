@@ -1,4 +1,5 @@
 import os
+import errno
 import stat
 import setsheets
 import tempfile
@@ -55,6 +56,37 @@ for _d in (kEventArchiveLoc, kDatabaseArchiveDir, kSheetMusicArchiveDir, kRecord
         
 from reportlab import rl_config
 rl_config.warnOnMissingFontGlyphs = 0
+
+def BookLockFile(book_name):
+    """The file that marks a book as being rebuilt: it holds 'lock-<pid>'
+    of the process rebuilding it (see crontask.regenerate_books)"""
+    return os.path.join(kCacheLoc, book_name + '.lock')
+
+def BookLockPid(book_name):
+    """The pid of the live process rebuilding the book, or None when there
+    is no lock file or the process that wrote it is gone (a rebuild cut off
+    partway leaves its lock file behind)"""
+    try:
+        with open(BookLockFile(book_name), 'r') as f:
+            txt = f.read()
+    except IOError:
+        return None
+    if not txt.startswith('lock-'):
+        return None
+    try:
+        pid = int(txt[len('lock-'):].strip())
+    except ValueError:
+        return None
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError as exc:
+        # EPERM: alive, but another user's (apache's rebuild seen by maint's cron)
+        if exc.errno == errno.EPERM:
+            return pid
+        return None
+    return pid
 
 kSections = [
     ('reel', 'Reels', 'Reel'),

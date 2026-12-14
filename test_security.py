@@ -1186,6 +1186,103 @@ class CQuietBookRegenerationTests(CWebTestBase):
     ])
 
 
+class CRebuildBooksTests(CWebTestBase):
+  """The admin page's Rebuild All Books button runs the rebuild in its own
+  process (a thread dies with the CGI process), and a lock file left by a
+  rebuild cut off partway doesn't show a book as rebuilding for ever"""
+
+  # A live process of another user: kill(1, 0) gives EPERM
+  kOtherUsersPid = 1
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    saved_umask = os.umask(0o022)
+    try:
+      import crontask    # sets the process umask on import
+    finally:
+      os.umask(saved_umask)
+    self.fCrontask = crontask
+    self.fStarted = []
+    self.fRealStart = crontask.start_rebuild_process
+    self.fPatch.Set(crontask, 'start_rebuild_process',
+                    lambda **kw: self.fStarted.append(kw) or '/x/rebuild-books.log')
+
+  def _Lock(self, name, pid):
+    with open(utils.BookLockFile(name), 'w') as f:
+      f.write('lock-%d' % pid)
+
+  def _DeadPid(self):
+    import subprocess
+    p = subprocess.Popen(['true'])
+    p.wait()
+    return p.pid
+
+  def test_lock_pid(self):
+    self.assertIsNone(utils.BookLockPid('all'))
+    self._Lock('all', os.getpid())
+    self.assertEqual(utils.BookLockPid('all'), os.getpid())
+    self._Lock('all', self.kOtherUsersPid)
+    self.assertEqual(utils.BookLockPid('all'), self.kOtherUsersPid)
+    self._Lock('all', self._DeadPid())
+    self.assertIsNone(utils.BookLockPid('all'))
+    with open(utils.BookLockFile('all'), 'w') as f:
+      f.write('garbage')
+    self.assertIsNone(utils.BookLockPid('all'))
+
+  def test_button_starts_forced_rebuild_process(self):
+    self._LogIn('admin@example.com', 'admin')
+    resp = self._Post(tunejam.kAdminRoute + '/rebuild-books')
+    self.assertEqual(self.fStarted, [{'force': True}])
+    self.assertIn('being regenerated in the background', resp.data)
+
+  def test_button_while_rebuilding_starts_nothing(self):
+    self._LogIn('admin@example.com', 'admin')
+    self._Lock('flip', self.kOtherUsersPid)
+    resp = self._Post(tunejam.kAdminRoute + '/rebuild-books')
+    self.assertEqual(self.fStarted, [])
+    self.assertIn('already being rebuilt', resp.data)
+
+  def test_stale_lock_is_ignored(self):
+    self._LogIn('admin@example.com', 'admin')
+    self._Lock('flip', self._DeadPid())
+    self.assertNotIn('rebuilding', self.fClient.get('/print').data)
+    self._Post(tunejam.kAdminRoute + '/rebuild-books')
+    self.assertEqual(self.fStarted, [{'force': True}])
+    self._Lock('flip', self.kOtherUsersPid)
+    self.assertIn('rebuilding', self.fClient.get('/print').data)
+
+  def test_regenerate_skips_while_another_process_rebuilds(self):
+    self._Lock('flip', self.kOtherUsersPid)
+    made = []
+    self.fPatch.Set(tunejam, 'generate_book_pdf', lambda *a, **kw: made.append(a))
+    self.assertFalse(self.fCrontask.regenerate_books(force=True, log=False))
+    self.assertEqual(made, [])
+    self.assertEqual(utils.BookLockPid('flip'), self.kOtherUsersPid)
+
+  def test_regenerate_removes_its_locks_on_error(self):
+    def fail(*args, **kw):
+      raise RuntimeError('boom')
+    self.fPatch.Set(tunejam, 'generate_book_pdf', fail)
+    self.assertRaises(RuntimeError, self.fCrontask.regenerate_books, force=True, log=False)
+    self.assertEqual([fn for fn in os.listdir(utils.kCacheLoc) if fn.endswith('.lock')], [])
+
+  def test_rebuild_process_is_detached(self):
+    import subprocess
+    log_file = os.path.join(utils.kCacheLoc, 'rebuild-books.log')
+    self.fPatch.Set(self.fCrontask, 'kRebuildLog', log_file)
+    calls = []
+    self.fPatch.Set(subprocess, 'Popen', lambda argv, **kw: calls.append((argv, kw)))
+    self.assertEqual(self.fRealStart(force=True), log_file)
+    (argv, kw), = calls
+    self.assertEqual(argv[0], sys.executable)
+    self.assertEqual(argv[1], os.path.join(_src_dir, 'website', 'crontask.py'))
+    self.assertEqual(argv[2:], ['--books-only', '--quiet', '--force'])
+    self.assertEqual(kw['stdout'].name, os.devnull)
+    self.assertEqual(kw['stderr'].name, log_file)
+    self.assertTrue(kw['close_fds'])
+    self.assertIs(kw['preexec_fn'], os.setsid)
+
+
 class CRedirectTests(CWebTestBase):
 
   def test_safe_local_path(self):
