@@ -2047,6 +2047,25 @@ class CRebuildBooksTests(CWebTestBase):
     self.assertRaises(RuntimeError, self.fCrontask.regenerate_books, force=True, log=False)
     self.assertEqual([fn for fn in os.listdir(utils.kCacheLoc) if fn.endswith('.lock')], [])
 
+  def test_regenerate_creates_missing_cache_dir(self):
+    # website/cache is git-ignored: a fresh checkout has none
+    shutil.rmtree(utils.kCacheLoc)
+    made = []
+    self.fPatch.Set(tunejam, 'generate_book_pdf', lambda *a, **kw: made.append(a))
+    self.assertTrue(self.fCrontask.regenerate_books(force=True, log=False))
+    self.assertTrue(made)
+    self.assertTrue(os.path.isdir(os.path.join(utils.kCacheLoc, 'book')))
+    self.assertEqual([fn for fn in os.listdir(utils.kCacheLoc) if fn.endswith('.lock')], [])
+
+  def test_rebuild_process_creates_missing_cache_dir(self):
+    import subprocess
+    shutil.rmtree(utils.kCacheLoc)
+    log_file = os.path.join(utils.kCacheLoc, 'rebuild-books.log')
+    self.fPatch.Set(self.fCrontask, 'kRebuildLog', log_file)
+    self.fPatch.Set(subprocess, 'Popen', lambda argv, **kw: None)
+    self.assertEqual(self.fRealStart(force=True), log_file)
+    self.assertTrue(os.path.isfile(log_file))
+
   def test_rebuild_process_is_detached(self):
     import subprocess
     log_file = os.path.join(utils.kCacheLoc, 'rebuild-books.log')

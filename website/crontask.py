@@ -69,6 +69,7 @@ def regenerate_books(force=False, log=True):
 
   # Write all lock files first, so /print shows every book as rebuilding
   # (Unlinking first: a stale one may belong to the other of maint and apache)
+  utils.CacheDir()      # a fresh checkout has no website/cache yet
   for book in all_books:
     lock_file = utils.BookLockFile(book.name)
     if os.path.exists(lock_file):
@@ -122,6 +123,7 @@ def start_rebuild_process(force=True):
   argv = [sys.executable, script, '--books-only', '--quiet']
   if force:
     argv.append('--force')
+  utils.CacheDir()      # kRebuildLog's directory
   devnull = open(os.devnull, 'r+')
   log = open(kRebuildLog, 'w')
   try:

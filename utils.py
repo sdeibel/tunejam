@@ -83,6 +83,15 @@ for _d in (kEventArchiveLoc, kDatabaseArchiveDir, kSheetMusicArchiveDir, kRecord
 from reportlab import rl_config
 rl_config.warnOnMissingFontGlyphs = 0
 
+def CacheDir(subdir=None):
+    """kCacheLoc, or its subdirectory subdir ('tune', 'tuneset', 'book'),
+    created if missing.  website/cache is git-ignored, so a fresh checkout
+    has none until fixperms.py (deploy.sh, the hourly cron) makes it with
+    its apache-writable mode, or this makes it first."""
+    path = kCacheLoc if subdir is None else os.path.join(kCacheLoc, subdir)
+    os.makedirs(path, exist_ok=True)
+    return path
+
 def BookLockFile(book_name):
     """The file that marks a book as being rebuilt: it holds 'lock-<pid>'
     of the process rebuilding it (see crontask.regenerate_books)"""
@@ -1018,9 +1027,7 @@ M:%(meter)s
         
     def _GetCacheFile(self, basename):
         
-        dirname = os.path.join(kCacheLoc, 'tune')
-        if not os.path.exists(dirname):
-            os.makedirs(dirname)
+        dirname = CacheDir('tune')
         
         fn = os.path.join(dirname, self.name+'-'+basename)
         if not os.path.exists(fn):
@@ -1124,9 +1131,7 @@ class CTuneSet:
 
     def _GetCacheFile(self, resource):
         
-        dirname = os.path.join(kCacheLoc, 'tuneset')
-        if not os.path.exists(dirname):
-            os.makedirs(dirname)
+        dirname = CacheDir('tuneset')
         
         fn = '-'.join([t.name for t in self.tunes]) + resource
         fn = os.path.join(dirname, fn)
@@ -1438,9 +1443,7 @@ class CSheetPage:
 
     def _GetCacheFile(self, resource):
         
-        dirname = os.path.join(kCacheLoc, 'tuneset')
-        if not os.path.exists(dirname):
-            os.makedirs(dirname)
+        dirname = CacheDir('tuneset')
         
         fn = self.tunes[0].name + resource
         fn = os.path.join(dirname, fn)
@@ -1826,9 +1829,7 @@ class CBook:
         
     def _GetCacheFile(self, book_type):
         
-        dirname = os.path.join(kCacheLoc, 'book')
-        if not os.path.exists(dirname):
-            os.makedirs(dirname)
+        dirname = CacheDir('book')
         
         fn = os.path.join(dirname, self.name + book_type)
         if not os.path.exists(fn):
