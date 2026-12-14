@@ -2604,6 +2604,70 @@ class CGhostscriptTests(unittest.TestCase):
     self.assertEqual(status, -1)
     self.assertIn('could not run', output)
 
+  def test_run_tool_stops_a_hung_tool(self):
+    # The sleep is the shell's child: killing only the shell would leave it
+    # holding the output pipe open for the whole 30 seconds
+    start = time.time()
+    status, output = utils._RunTool(['sh', '-c', 'echo started; sleep 30; echo late'],
+                                    timeout=1)
+    self.assertLess(time.time() - start, 10)
+    self.assertEqual(status, utils.kToolTimedOut)
+    self.assertEqual(output, 'Error: sh ran over 1 seconds and was stopped\nstarted\n')
+
+  def _HangingTool(self, name, output_arg):
+    """A stand-in tool that writes a partial output file (the argument
+    after output_arg, or the one starting with it) and then hangs"""
+    fn = os.path.join(self.fTmp, name)
+    with open(fn, 'w') as f:
+      f.write('#!/bin/sh\n'
+              'out=\n'
+              'while [ $# -gt 0 ]; do\n'
+              '  case "$1" in\n'
+              '    %(arg)s) out="$2"; shift ;;\n'
+              '    %(arg)s*) out="${1#%(arg)s}" ;;\n'
+              '  esac\n'
+              '  shift\n'
+              'done\n'
+              'echo partial > "$out"\n'
+              'echo "%(name)s: working"\n'
+              'sleep 30\n' % {'arg': output_arg, 'name': name})
+    os.chmod(fn, 0o700)
+    return fn
+
+  def test_hung_abcm2ps_is_reported_and_leaves_no_file(self):
+    # From cron the report is the hour's mail: one line, and no partial
+    # EPS cached as if it were the tune's music
+    tool = self._HangingTool('slow-abcm2ps', '-O')
+    target = os.path.join(self.fTmp, 'notes.eps')
+    saved = utils.kExecutable, utils.kToolTimeoutSeconds
+    utils.kExecutable, utils.kToolTimeoutSeconds = tool, 1
+    try:
+      err = self._CaptureStderr(lambda: self.assertIsNone(
+        utils.ABCToPostscript('X:1\nK:G\nGAB|\n', eps=True, target=target,
+                              subject='tune slow')))
+    finally:
+      utils.kExecutable, utils.kToolTimeoutSeconds = saved
+    self.assertEqual(err, 'tune slow: abcm2ps failed: Error: slow-abcm2ps ran over 1 '
+                          'seconds and was stopped\n')
+    self.assertFalse(os.path.exists(target))
+
+  def test_hung_gs_fails_the_book_and_keeps_old_target(self):
+    # So the build ends, crontask reports it and the book's lock goes
+    tool = self._HangingTool('slow-gs', '-sOutputFile=')
+    files = [self._Make('a.pdf')]
+    target = self._Make('book.pdf', 'old book')
+    saved = list(utils.kGhostscriptArgs), utils.kToolTimeoutSeconds
+    utils.kGhostscriptArgs[0], utils.kToolTimeoutSeconds = tool, 1
+    try:
+      with self.assertRaises(utils.CBookError) as cm:
+        utils.ConcatenatePDFFiles(files, target)
+    finally:
+      utils.kGhostscriptArgs[:], utils.kToolTimeoutSeconds = saved
+    self.assertIn('Error: slow-gs ran over 1 seconds and was stopped', str(cm.exception))
+    with open(target) as f:
+      self.assertEqual(f.read(), 'old book')
+    self.assertEqual(sorted(os.listdir(self.fTmp)), ['a.pdf', 'book.pdf', 'slow-gs'])
+
   def test_tool_failures_reported_once_per_subject(self):
     err = self._CaptureStderr(lambda: [
       utils.ReportToolFailure('tune x', 'gs', 'GPL Ghostscript 9\nError: /undefined in y0\n'

@@ -2411,13 +2411,13 @@ def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None, subject=
 
     status, output = _RunTool([kExecutable, fn] + mode_args + ['-O', target])
 
-    if not os.path.exists(target):
-        if svg:
-            wrote_to = target[:-4] + '001.svg'
-        elif eps:
-            wrote_to = target[:-4] + '001.eps'
-        else:
-            wrote_to = target[:-3] + '001.ps'
+    if status == kToolTimedOut:
+        # What it wrote before it was stopped is partial
+        for partial in (target, _ABCNumberedOutput(target, svg, eps)):
+            if os.path.exists(partial):
+                os.remove(partial)
+    elif not os.path.exists(target):
+        wrote_to = _ABCNumberedOutput(target, svg, eps)
         if os.path.exists(wrote_to):
             # Another process may do this at the same time
             try:
@@ -2431,23 +2431,62 @@ def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None, subject=
         return None
     return target
 
-def _RunTool(argv):
+def _ABCNumberedOutput(target, svg, eps):
+    """The file abcm2ps writes instead of target when it numbers its
+    output (name001.svg, .eps or .ps)"""
+    if svg:
+        return target[:-4] + '001.svg'
+    elif eps:
+        return target[:-4] + '001.eps'
+    else:
+        return target[:-3] + '001.ps'
+
+# How long one abcm2ps or gs run may take before _RunTool stops it.  The
+# longest is gs joining the flip book: about 3 minutes on the server (gs
+# 9.54, one core, 303 pages, 2026-12-14) and under a minute on the Mac.  A
+# hung tool would otherwise hold its book's lock for good, and every later
+# hourly run would leave the books alone.  The clock stops while the
+# machine sleeps, so a laptop closed mid-build doesn't count against it.
+kToolTimeoutSeconds = 30 * 60
+
+# The status _RunTool returns for a tool it stopped at the timeout
+kToolTimedOut = -2
+
+def _RunTool(argv, timeout=None):
     """Run an external tool (abcm2ps, gs) and return (exit status, its
     stdout and stderr together).  No shell: each argument, a path with a
     tune or event name in it included, reaches the tool as is.  The
     project's bin directory is searched after PATH, as before.  The output
     is captured, not passed on: under CGI stdout is the response, and from
-    cron every line would be mailed."""
+    cron every line would be mailed.  A tool still running after timeout
+    seconds (kToolTimeoutSeconds by default) is killed, with its process
+    group, and the status is kToolTimedOut, its output starting with an
+    error line saying so (the line ReportToolFailure shows); any output
+    file it left may be partial."""
     import subprocess
+    import signal
+    if timeout is None:
+        timeout = kToolTimeoutSeconds
     env = dict(os.environ)
     env['PATH'] = env.get('PATH', '/usr/bin:/bin') + os.pathsep + os.path.join(kBaseDir, 'bin')
     try:
+        # Its own session, so a timeout kills anything it started too
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                env=env, close_fds=True)
+                                env=env, close_fds=True, start_new_session=True)
     except OSError as e:
         return -1, 'could not run %s: %s' % (argv[0], e)
-    output = proc.communicate()[0].decode('utf-8', 'replace')
-    return proc.returncode, output
+    try:
+        output = proc.communicate(timeout=timeout)[0]
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            # Already gone
+            proc.kill()
+        output = proc.communicate()[0].decode('utf-8', 'replace')
+        return kToolTimedOut, ('Error: %s ran over %d seconds and was stopped\n'
+                               % (os.path.basename(argv[0]), timeout)) + output
+    return proc.returncode, output.decode('utf-8', 'replace')
 
 # Every gs run starts with these: -dSAFER keeps PostScript from reading or
 # writing other files or running commands.  Run gs only through
