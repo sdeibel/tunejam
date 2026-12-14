@@ -242,23 +242,8 @@ class CEventAndSpecInjectionTests(CSecurityTestBase):
     event.title = 'Old Jam'
     event.owner = 'owner@example.com'
     event.WriteEvent()
-
-    class CFailingFile(object):
-      """Writes part of the data, then fails like a full disk."""
-      def __init__(self, path, mode):
-        self.fFile = open(path, mode)
-      def write(self, data):
-        self.fFile.write(data[:5])
-        raise IOError(28, 'No space left on device')
-      def close(self):
-        self.fFile.close()
-
     event.title = 'New Jam'
-    utils.open = CFailingFile
-    try:
-      self.assertRaises(IOError, event.WriteEvent)
-    finally:
-      del utils.open
+    self._AssertWriteFails(event.WriteEvent)
     back = utils.CEvent('evt')
     back.ReadEvent()
     self.assertEqual(back.title, 'Old Jam')
@@ -275,6 +260,62 @@ class CEventAndSpecInjectionTests(CSecurityTestBase):
     back.ReadEvent()
     self.assertEqual(back.title, 'Jam Two')
     self.assertEqual(os.listdir(utils.kEventsLoc), ['evt.evt'])
+
+  def _AssertWriteFails(self, write):
+    """Call write() with utils' open() giving files that write part of
+    the data and then fail like a full disk, and check it raises."""
+
+    class CFailingFile(object):
+      def __init__(self, path, mode):
+        self.fFile = open(path, mode)
+      def write(self, data):
+        self.fFile.write(data[:5])
+        raise IOError(28, 'No space left on device')
+      def close(self):
+        self.fFile.close()
+
+    utils.open = CFailingFile
+    try:
+      self.assertRaises(IOError, write)
+    finally:
+      del utils.open
+
+  def test_write_event_order_failure_keeps_old_file(self):
+    utils.WriteEventOrder({'active': ['a', 'b'], 'older': ['c']})
+    self._AssertWriteFails(lambda: utils.WriteEventOrder({'active': [], 'older': []}))
+    self.assertEqual(utils.ReadEventOrder(), {'active': ['a', 'b'], 'older': ['c']})
+    self.assertEqual(os.listdir(utils.kEventsLoc), ['_order.json'])
+
+  def test_write_event_order_replaces_file_and_leaves_no_temp(self):
+    utils.WriteEventOrder({'active': ['a'], 'older': []})
+    utils.WriteEventOrder({'active': ['b'], 'older': ['a']})
+    self.assertEqual(utils.ReadEventOrder(), {'active': ['b'], 'older': ['a']})
+    self.assertEqual(os.listdir(utils.kEventsLoc), ['_order.json'])
+
+  def test_write_spec_failure_keeps_old_file(self):
+    obj = self._NewTune()
+    obj.WriteSpec()
+    obj = utils.CTune('sectest')
+    obj.ReadDatabase()
+    obj.title = 'Changed Reel'
+    self._AssertWriteFails(obj.WriteSpec)
+    back = utils.CTune('sectest')
+    back.ReadDatabase()
+    self.assertEqual(back.title, 'Test Reel')
+    self.assertEqual(back.owner, 'user@example.com')
+    self.assertEqual(os.listdir(utils.kDatabaseDir), ['sectest.spec'])
+
+  def test_write_spec_replaces_file_and_leaves_no_temp(self):
+    obj = self._NewTune()
+    obj.WriteSpec()
+    obj = utils.CTune('sectest')
+    obj.ReadDatabase()
+    obj.title = 'Changed Reel'
+    obj.WriteSpec()
+    back = utils.CTune('sectest')
+    back.ReadDatabase()
+    self.assertEqual(back.title, 'Changed Reel')
+    self.assertEqual(os.listdir(utils.kDatabaseDir), ['sectest.spec'])
 
   def test_event_rename_route_refuses_injection(self):
     event = utils.CEvent('evt')

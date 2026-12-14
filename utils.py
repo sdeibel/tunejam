@@ -378,13 +378,7 @@ class CTune:
                 line = line.encode('utf-8')
             encoded.append(line)
 
-        # Write to a temp file first, then rename, to avoid truncating
-        # the original if an error occurs during the write
-        tmp = fullpath + '.tmp'
-        f = open(tmp, 'w')
-        f.writelines(encoded)
-        f.close()
-        os.rename(tmp, fullpath)
+        WriteFileAtomic(fullpath, ''.join(encoded))
 
     def InvalidateCaches(self):
         """Remove cached files for this tune to force regeneration."""
@@ -1956,25 +1950,7 @@ class CEvent:
                 line = line.encode('utf-8')
             encoded.append(line)
 
-        # Write a temp file and rename it over the event, so an error
-        # partway through (a full disk, say) leaves the old file whole and
-        # a reader never sees a half-written one.  The name holds the pid
-        # so two processes writing the same event don't share a temp file,
-        # and doesn't end in .evt so ReadEvents never lists it.  The temp
-        # file gets the process umask (007 under the CGI and cron), like
-        # a newly created event; fixperms.py sets owner and group hourly.
-        tmp = '%s.%d.tmp' % (fn, os.getpid())
-        try:
-            f = open(tmp, 'w')
-            try:
-                f.write('\n'.join(encoded))
-            finally:
-                f.close()
-            os.rename(tmp, fn)
-            tmp = None
-        finally:
-            if tmp is not None and os.path.exists(tmp):
-                os.unlink(tmp)
+        WriteFileAtomic(fn, '\n'.join(encoded))
 
     def TouchLastActive(self):
         self.last_active = time.time()
@@ -2031,9 +2007,7 @@ def WriteEventOrder(order):
     """Write the event ordering file."""
     import json
     path = _EventOrderPath()
-    f = open(path, 'w')
-    f.write(json.dumps(order, indent=2))
-    f.close()
+    WriteFileAtomic(path, json.dumps(order, indent=2))
 
 def BuildInitialEventOrder():
     """Scan all events and build the initial ordering based on years in titles.
@@ -2471,6 +2445,28 @@ def IsFileNewer(name1, name2):
     return (mod_time1 > mod_time2)
     
 kCGI = False
+
+def WriteFileAtomic(path, data):
+    """Write data (a byte string) to path through a temp file renamed over
+    it, so an error partway through (a full disk, say) leaves the old file
+    whole and a reader never sees a half-written one.  The temp file,
+    <path>.<pid>.tmp, holds the pid so two processes writing the same file
+    don't share one, and doesn't end in the data file's own extension, so
+    directory scans skip it; data-commit.sh keeps a leftover one out of the
+    data repo.  It gets the process umask (007 under the CGI and cron),
+    like a newly created file; fixperms.py sets owner and group hourly."""
+    tmp = '%s.%d.tmp' % (path, os.getpid())
+    try:
+        f = open(tmp, 'wb')
+        try:
+            f.write(data)
+        finally:
+            f.close()
+        os.rename(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None and os.path.exists(tmp):
+            os.unlink(tmp)
 
 class CDataError(RuntimeError):
     """Raised by error() under CGI, where exiting is not an option"""
