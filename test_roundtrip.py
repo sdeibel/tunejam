@@ -28,21 +28,24 @@ def _get_num_columns(parsed):
   for part in reversed(parsed):
     count = sum(1 for m in part if m not in ('|:', ':|'))
     counts[count] += 1
-  top_count = 0
-  top_freq = 0
-  for count, freq in counts.items():
-    if freq > top_freq:
-      top_freq = freq
-      top_count = count
-  count = top_count
-  if count / 5 * 5 == count:
-    return 5
-  elif count / 4 * 4 == count:
-    return 4
-  elif count / 2 * 2 == count:
-    return count / 2
-  else:
-    return count
+
+  def columns(count):
+    if count % 5 == 0:
+      return 5
+    elif count % 4 == 0:
+      return 4
+    elif count % 2 == 0:
+      return count // 2
+    else:
+      return count
+
+  def tie_rank(count):
+    cols = columns(count)
+    return (0 if cols == 4 else 1 if cols == 5 else 2 if count % 2 == 0 else 3, count)
+
+  if not counts:
+    return columns(0)
+  return columns(min(counts, key=lambda c: (-counts[c], tie_rank(c))))
 
 
 def _reconstruct_chords(form):
@@ -203,7 +206,7 @@ def build_save_form_data(obj):
   if not chord_parts:
     ttype = obj.klass.split(',')[0] if obj.klass else 'reel'
     defaults = utils.kDefaultsByType.get(ttype, utils.kDefaultsByType['reel'])
-    nc = defaults['measures'] / defaults['rows']
+    nc = defaults['measures'] // defaults['rows']
     num_columns = nc
     for p in range(2):
       rows = []
@@ -303,7 +306,7 @@ def test_title_only_roundtrip(tune_name):
   obj.ReadDatabase()
   spec_path = obj._GetSpecFile()
 
-  original_content = open(spec_path).read()
+  original_content = open(spec_path, encoding='utf-8', newline='').read()
   original_lines = original_content.splitlines()
 
   # Build form data as the editor would
@@ -321,7 +324,7 @@ def test_title_only_roundtrip(tune_name):
     apply_form_data(tune_name, form_data)
 
     # Read back and compare
-    new_content = open(spec_path).read()
+    new_content = open(spec_path, encoding='utf-8', newline='').read()
     new_lines = new_content.splitlines()
 
     # Find differences, separating content changes from whitespace-only changes

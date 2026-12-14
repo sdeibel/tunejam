@@ -1,4 +1,4 @@
-#!/home/maint/music/bin/python2.7
+#!/home/maint/music/py3/bin/python3
 
 # To use this script, Apache needs to be configured with the following:
 
@@ -42,9 +42,11 @@ import traceback
 
 def _Fail(what):
   sys.stderr.write('tunejam.cgi: %s\n%s\n' % (what, traceback.format_exc()))
-  sys.stdout.write('Status: 500 Internal Server Error\r\n'
-                   'Content-Type: text/plain\r\n\r\n'
-                   'Internal server error\n')
+  # As bytes, on the binary stream CGIHandler writes the response to
+  sys.stdout.buffer.write(b'Status: 500 Internal Server Error\r\n'
+                          b'Content-Type: text/plain\r\n\r\n'
+                          b'Internal server error\n')
+  sys.stdout.buffer.flush()
 
 try:
   import tunejam

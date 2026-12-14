@@ -36,46 +36,41 @@ import json
 # JSString() before it reaches a <script> or an on* handler (there, as
 # Esc(JSString(x)), since the handler is itself an attribute).
 
-def Esc(text):
-  """Escape text for HTML element content or a quoted attribute value.
-  None gives ''; unicode is returned as UTF-8 bytes, like the rest of the
-  page; other non-strings are str()'d."""
-  if text is None:
+def _Text(value):
+  """value as str: None is '', bytes are decoded as UTF-8 (a stray value
+  from a subprocess or a binary read), other non-strings are str()'d."""
+  if value is None:
     return ''
-  if isinstance(text, unicode):
-    text = text.encode('utf-8')
-  elif not isinstance(text, str):
-    text = str(text)
+  if isinstance(value, str):
+    return value
+  if isinstance(value, bytes):
+    return value.decode('utf-8', 'replace')
+  return str(value)
+
+def Esc(text):
+  """Escape text for HTML element content or a quoted attribute value,
+  returning str.  None gives ''; other non-strings are str()'d."""
+  text = _Text(text)
   return (text.replace('&', '&amp;').replace('<', '&lt;')
               .replace('>', '&gt;').replace('"', '&quot;')
               .replace("'", '&#39;'))
 
 def JSString(text):
-  """Return text as a JavaScript string literal, quotes included, safe
-  inside a <script> block: '<', '>' and '&' are \\u escapes, so no
-  '</script>' or '<!--' can end the block.  In an on* attribute, also
-  Esc() the result."""
-  if text is None:
-    text = ''
-  if isinstance(text, str):
-    text = text.decode('utf-8', 'replace')
-  elif not isinstance(text, unicode):
-    text = unicode(text)
-  s = json.dumps(text)
+  """Return text as a JavaScript string literal (a str), quotes
+  included, safe inside a <script> block: '<', '>' and '&' are \\u
+  escapes, so no '</script>' or '<!--' can end the block.  Non-ASCII
+  is \\u escaped too.  In an on* attribute, also Esc() the result."""
+  s = json.dumps(_Text(text))
   return (s.replace('<', '\\u003c').replace('>', '\\u003e')
            .replace('&', '\\u0026'))
 
 def _Attr(value):
-  """An attribute value for a double-quoted attribute: '"' becomes
-  &quot; so no value can end the attribute and add others.  Done for
-  every attribute the classes below write.  '&' is left alone, since
+  """An attribute value (a str) for a double-quoted attribute: '"'
+  becomes &quot; so no value can end the attribute and add others.  Done
+  for every attribute the classes below write.  '&' is left alone, since
   callers pass entities (&#9834;) and already-escaped text; '<' and '>'
   are harmless inside a quoted value."""
-  if isinstance(value, unicode):
-    value = value.encode('utf-8')
-  elif not isinstance(value, str):
-    value = str(value)
-  return value.replace('"', '&quot;')
+  return _Text(value).replace('"', '&quot;')
 
 kSafeInlineTags = ('i', 'b', 'em', 'strong', 'u', 'br', 'p', 'sup', 'sub')
 
@@ -120,22 +115,22 @@ class CTag:
     self.item_sep = item_sep
     self.body = []
     
-    anames = attribs.keys()[:]
+    anames = list(attribs.keys())
     anames.sort()
-    if attribs.has_key('id'):
+    if 'id' in attribs:
       anames.remove('id')
       if attribs['id'] is not None:
         anames.insert(0, 'id')
-    if attribs.has_key('hclass'):
+    if 'hclass' in attribs:
       anames.remove('hclass')
       if attribs['hclass'] is not None:
         anames.insert(0, 'class')      
         attribs['class'] = attribs['hclass']
       del attribs['hclass']
 
-    if attribs.has_key('bgcolor'):
+    if 'bgcolor' in attribs:
       attribs['bgcolor'] = MakeHTMLColor(attribs['bgcolor'])
-    if attribs.has_key('fgcolor'):
+    if 'fgcolor' in attribs:
       attribs['fgcolor'] = MakeHTMLColor(attribs['fgcolor'])
 
     tattribs = []
@@ -250,13 +245,13 @@ class CTable(CTag):
   def __init__(self, body=None, **attribs):
 
     # Common defaults
-    if not attribs.has_key('cellpadding'):
+    if 'cellpadding' not in attribs:
       attribs['cellpadding'] = 0
-    if not attribs.has_key('cellspacing'):
+    if 'cellspacing' not in attribs:
       attribs['cellspacing'] = 0
-    if not attribs.has_key('border'):
+    if 'border' not in attribs:
       attribs['border'] = 0
-    if not attribs.has_key('width'):
+    if 'width' not in attribs:
       attribs['width'] = '99%'
     elif attribs['width'] is None:
       del attribs['width']
@@ -273,7 +268,7 @@ class CTable(CTag):
             return x
           else:
             return CTR(x)
-        body = map(ensure_tr, body)
+        body = [ensure_tr(x) for x in body]
       else:
         body = CTR(body)
     CTag.append(self, body)
@@ -295,7 +290,7 @@ class CTR(CTag):
           return x
         else:
           return CTD(x)
-      body = map(ensure_td, body)
+      body = [ensure_td(x) for x in body]
     elif not isinstance(body, CTD):
       body = CTD(body)
     CTag.append(self, body)
@@ -326,11 +321,11 @@ class CH(CTD):
 
     CTag.__init__(self, 'th', body, **attribs)
 
-    if attribs.has_key('hclass') and attribs['hclass'] is not None:
+    if 'hclass' in attribs and attribs['hclass'] is not None:
       hclass = ' class="%s"' % _Attr(attribs['hclass'])
     else:
       hclass = ''
-    if attribs.has_key('id'):
+    if 'id' in attribs:
       id = ' id="%s"' % _Attr(attribs['id'])
     else:
       id = ''
@@ -352,11 +347,11 @@ class CText(CTag):
     if type(body) in (list, tuple):
       body = ''.join([str(s) for s in body])
       
-    if attribs.has_key('hclass') and attribs['hclass'] is not None:
+    if 'hclass' in attribs and attribs['hclass'] is not None:
       hclass = ' class="%s"' % _Attr(attribs['hclass'])
     else:
       hclass = ''
-    if attribs.has_key('id') and attribs['id'] is not None:
+    if 'id' in attribs and attribs['id'] is not None:
       id = ' id="%s"' % _Attr(attribs['id'])
     else:
       id = ''
@@ -369,57 +364,57 @@ class CText(CTag):
     if not nospan and (hclass != '' or id != ''):
       start.append('<span%s%s>' % (hclass, id))
     
-    if attribs.has_key('onclick') and attribs['onclick']:
+    if 'onclick' in attribs and attribs['onclick']:
       onclick = ' onClick="%s"' % _Attr(attribs['onclick'])
     else:
       onclick = ''
 
-    if attribs.has_key('href') and attribs['href']:
+    if 'href' in attribs and attribs['href']:
       start.append('<a href="%s"%s%s%s>' % (_Attr(attribs['href']), hclass, id, onclick))
-    if attribs.has_key('hname'):
+    if 'hname' in attribs:
       start.append('<a name="%s">' % _Attr(attribs['hname']))
-    if attribs.has_key('title_level'):
+    if 'title_level' in attribs:
       start.append('<h%s%s%s>' % (attribs['title_level'], hclass, id))
     had_font = 0
-    if attribs.has_key('font') or attribs.has_key('size') or attribs.has_key('color'):
+    if 'font' in attribs or 'size' in attribs or 'color' in attribs:
       start.append('<font')
-      if attribs.has_key('font'):
+      if 'font' in attribs:
         start.append(' name="%s"' % _Attr(attribs['font']))
         del attribs['font']
-      if attribs.has_key('size'):
+      if 'size' in attribs:
         start.append(' size="%s"' % _Attr(attribs['size']))
         del attribs['size']
-      if attribs.has_key('color'):
+      if 'color' in attribs:
         start.append(' color="%s"' % _Attr(attribs['color']))
         del attribs['color']
       start.append('>')
       had_font = 1
     if attribs.get('bold', 0):
       start.append('<b>')
-    if attribs.has_key('italic'):
+    if 'italic' in attribs:
       start.append('<i>')
-    if attribs.has_key('underline'):
+    if 'underline' in attribs:
       start.append('<u>')
         
     end = []
-    if attribs.has_key('underline'):
+    if 'underline' in attribs:
       end.append('</u>')
       del attribs['underline']
-    if attribs.has_key('italic'):
+    if 'italic' in attribs:
       end.append('</i>')
       del attribs['italic']
-    if attribs.has_key('bold'):
+    if 'bold' in attribs:
       end.append('</b>')
       del attribs['bold']
     if had_font:
       end.append('</font>')
-    if attribs.has_key('title_level'):
+    if 'title_level' in attribs:
       end.append('</h%s>' % attribs['title_level'])
       del attribs['title_level']
-    if attribs.has_key('hname'):
+    if 'hname' in attribs:
       end.append('</a>')
       del attribs['hname']
-    if attribs.has_key('href'):
+    if 'href' in attribs:
       end.append('</a>')
       del attribs['href']
     if not nospan and (hclass != '' or id != ''):
@@ -504,7 +499,7 @@ class CImage(CTag):
     if onmouseout is not None:
       del attribs['onmouseout']
     self.onmouseout = onmouseout
-    if not attribs.has_key('border'):
+    if 'border' not in attribs:
       attribs['border'] = 0
     self.hclass = attribs.get('hclass')
     self.id = attribs.get('id')
@@ -558,7 +553,7 @@ class CLabel(CTag):
   """Attribs: hfor (replaced w/ 'for')"""
   def __init__(self, label, **attribs):
     
-    if attribs.has_key('hfor'):
+    if 'hfor' in attribs:
       attribs['for'] = attribs['hfor']
       del attribs['hfor']
     CTag.__init__(self, 'label', label, '\n', **attribs)
@@ -568,12 +563,12 @@ class CInput(CTag):
   """Attribs: hclass, id, type, size, maxlength, name, value, onclick"""
   def __init__(self, **attribs):
     self.checked = 0
-    if attribs.has_key('checked'):
+    if 'checked' in attribs:
       self.checked = attribs['checked']
       del attribs['checked']
-    if not attribs.has_key('hclass') and attribs.has_key('type'):
+    if 'hclass' not in attribs and 'type' in attribs:
       attribs['hclass'] = attribs['type']
-    if attribs.has_key('onclick'):
+    if 'onclick' in attribs:
       attribs['onClick'] = attribs['onclick']
       del attribs['onclick']
     CTag.__init__(self, 'input', None, '\n', **attribs)
@@ -631,11 +626,11 @@ class COption:
 class CTextArea(CTag):
   """Attribs: rows, cols, type, name, hclass, id"""
   def __init__(self, body, **attribs):
-    if not attribs.has_key('type'):
+    if 'type' not in attribs:
       attribs['type'] = 'text'
-    if not attribs.has_key('rows'):
+    if 'rows' not in attribs:
       attribs['rows'] = 5
-    if not attribs.has_key('cols'):
+    if 'cols' not in attribs:
       attribs['cols'] = 40
     CTag.__init__(self, 'textarea', body, '\n', **attribs)
 

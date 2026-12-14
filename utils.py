@@ -8,7 +8,8 @@ import time
 import collections
 import random
 import string
-from html import * 
+import io
+from htmlgen import * 
 
 # Configuration
 kFontSize = 18
@@ -50,6 +51,31 @@ kEventsLoc = os.path.join(kDataDir, 'events')
 kEventArchiveLoc = os.path.join(kEventsLoc, 'archive')
 kJSDir = os.path.join(_kSrcDir, 'website', 'js')
 
+def FloatText(value):
+    """A number (a time.time() value, say) as data files have always held
+    it: a float as Python 2's str() wrote it, to 12 significant digits
+    with '.0' added to a whole number, so files written under Python 3
+    match those written under 2.7 (Python 3's str() gives all 17)."""
+    if not isinstance(value, float):
+        return str(value)
+    text = '%.12g' % value
+    if text.lstrip('-').isdigit():
+        text += '.0'
+    return text
+
+def OpenText(path, mode='r'):
+    """Open a data file (.spec, .evt, .book, .abc, .profile, a token,
+    a config or log file) as text: UTF-8, and with no newline
+    translation, so a line read keeps its own ending (\r\n included)
+    and only '\n' ends a line, as with Python 2's byte strings.  Writing
+    turns no '\n' into anything else.  A byte that isn't UTF-8 (only a
+    hand edit could leave one) reads as U+FFFD rather than failing the
+    page."""
+    if 'b' in mode:
+        raise ValueError('OpenText is for text; use open() for bytes')
+    errors = 'replace' if mode.startswith('r') and '+' not in mode else 'strict'
+    return io.open(path, mode, encoding='utf-8', errors=errors, newline='\n')
+
 for _d in (kEventArchiveLoc, kDatabaseArchiveDir, kSheetMusicArchiveDir, kRecordingsArchiveDir):
     if not os.path.exists(_d):
         os.mkdir(_d)
@@ -67,7 +93,7 @@ def BookLockPid(book_name):
     is no lock file or the process that wrote it is gone (a rebuild cut off
     partway leaves its lock file behind)"""
     try:
-        with open(BookLockFile(book_name), 'r') as f:
+        with OpenText(BookLockFile(book_name)) as f:
             txt = f.read()
     except IOError:
         return None
@@ -166,7 +192,7 @@ class CTune:
         if fullpath is None:
             error("Could not find spec for %s" % self.name)
             
-        f = open(fullpath)
+        f = OpenText(fullpath)
         lines = f.readlines()
         f.close()
     
@@ -262,7 +288,7 @@ class CTune:
         if fullpath is None:
             error("Could not find spec for %s" % self.name)
 
-        f = open(fullpath)
+        f = OpenText(fullpath)
         lines = f.readlines()
         f.close()
 
@@ -286,7 +312,7 @@ class CTune:
         for line in new_chords_text.splitlines():
             new_lines.append(line + '\n')
 
-        f = open(fullpath, 'w')
+        f = OpenText(fullpath, 'w')
         f.writelines(new_lines)
         f.close()
 
@@ -369,16 +395,7 @@ class CTune:
             for c_line in self.chords.rstrip('\n').split('\n'):
                 lines.append(c_line + '\n')
 
-        # Encode any unicode strings to UTF-8 bytes before writing
-        # (Flask form data in Python 2 returns unicode, which can't be
-        # written directly to a byte-mode file if it contains non-ASCII)
-        encoded = []
-        for line in lines:
-            if isinstance(line, unicode):
-                line = line.encode('utf-8')
-            encoded.append(line)
-
-        WriteFileAtomic(fullpath, ''.join(encoded))
+        WriteFileAtomic(fullpath, ''.join(lines))
 
     def InvalidateCaches(self):
         """Remove cached files for this tune to force regeneration."""
@@ -573,7 +590,7 @@ M:%(meter)s
         if fn is None:
             return None
         
-        with open(fn, 'r') as f:
+        with OpenText(fn) as f:
             self.sheet = f.read()
             return self.sheet
         
@@ -952,34 +969,36 @@ M:%(meter)s
             # Draw chords
             for row in part:
                 hpos = 0
-                vtextpos = v_pos - row_height + kFontSize / 2
+                vtextpos = v_pos - row_height + kFontSize // 2
                 for j, chord in enumerate(row):
                     if chord == ':':
                         if j == 0:
-                            cpos = hpos + kFontSize / 3
+                            cpos = hpos + kFontSize // 3
                         elif j == 5:
-                            cpos = hpos - kFontSize / 3
+                            cpos = hpos - kFontSize // 3
                         else:
-                            cpos = hpos + kFontSize / 2
+                            cpos = hpos + kFontSize // 2
                         s = String(cpos, vtextpos, chord)
                         s.fontName = kFontName
                         s.fontSize = kFontSize
                         drawing.add(s)
                     else:
-                        s = String(hpos+kFontSize/2, vtextpos, chord)
+                        s = String(hpos+kFontSize//2, vtextpos, chord)
                         s.fontName = kFontName
                         s.fontSize = kFontSize
                         drawing.add(s)
                     hpos += col_widths[j]
                 v_pos -= row_height
 
-        # Draw lines on right and left
-        line_width = kFontSize / 6
-        line = Line(line_width/2, 0, line_width/2, height)
+        # Draw lines on right and left.  Integer division, as the layout
+        # has always had (Python 2): the lines sit a half point further in
+        # with true division.
+        line_width = kFontSize // 6
+        line = Line(line_width//2, 0, line_width//2, height)
         line.strokeWidth = line_width
         line.strokeColor = colors.black
         drawing.add(line)
-        line = Line(width - line_width/2, 0, width - line_width/2, height)
+        line = Line(width - line_width//2, 0, width - line_width//2, height)
         line.strokeWidth = line_width
         line.strokeColor = colors.black
         drawing.add(line)
@@ -1564,7 +1583,7 @@ class CBook:
 
         if not os.path.isfile(fn):
             error("Could not find book %s" % name)
-        f = open(fn)
+        f = OpenText(fn)
         lines = f.readlines()
         f.close()
 
@@ -1660,19 +1679,13 @@ class CBook:
         return target + '.tunes'
 
     def _Contents(self):
-        """The book's tunes, one line per page, as a byte string.  Mtimes
+        """The book's tunes, one line per page, as a str.  Mtimes
         can't show a tune that has left the book (deleted, made incomplete,
         lost its chords), so the PDF is stale when this differs from the
         list saved with it."""
         lines = []
         for page in self.pages:
-            names = []
-            for tune in page.tunes:
-                name = tune.name
-                if isinstance(name, unicode):
-                    name = name.encode('utf-8')
-                names.append(name)
-            lines.append(' '.join(names))
+            lines.append(' '.join(tune.name for tune in page.tunes))
         return '\n'.join(lines) + '\n'
     
     def GeneratePDFIndex(self):
@@ -1829,7 +1842,7 @@ class CBook:
             contents_file = self._ContentsFile(fn)
             if not os.path.exists(contents_file):
                 return fn, False
-            with open(contents_file, 'rb') as f:
+            with OpenText(contents_file) as f:
                 saved = f.read()
             if saved != self._Contents():
                 return fn, False
@@ -1917,7 +1930,7 @@ class CEvent:
         if not os.path.exists(fn):
             return
         
-        f = open(fn, 'r')
+        f = OpenText(fn)
         lines = f.read()
         f.close()
         
@@ -1979,24 +1992,14 @@ class CEvent:
             description = NormalizeNewlines(self.description).replace('\n', '\\n')
             lines.append('description:%s' % CheckSingleLine(description, 'event description'))
         if self.last_active:
-            lines.append('last_active:%s' % self.last_active)
+            lines.append('last_active:%s' % FloatText(self.last_active))
         for sid in self.sets:
             CheckSingleLine(sid, 'set')
             lines.append(sid)
             for ptime in self.stats[sid]:
-                lines.append('  ' + str(ptime))
+                lines.append('  ' + FloatText(ptime))
 
-        # Flask form values are unicode, while values read back from the
-        # file are UTF-8 byte strings: encode each line before joining, so
-        # a non-ASCII title or description neither fails the join nor the
-        # write to the byte-mode file
-        encoded = []
-        for line in lines:
-            if isinstance(line, unicode):
-                line = line.encode('utf-8')
-            encoded.append(line)
-
-        WriteFileAtomic(fn, '\n'.join(encoded))
+        WriteFileAtomic(fn, '\n'.join(lines))
 
     def TouchLastActive(self):
         self.last_active = time.time()
@@ -2038,7 +2041,7 @@ def ReadEventOrder():
     """Read the event ordering file. Creates it if missing."""
     path = _EventOrderPath()
     if os.path.exists(path):
-        f = open(path, 'r')
+        f = OpenText(path)
         try:
             import json
             order = json.loads(f.read())
@@ -2136,16 +2139,11 @@ def TuneInUseBy(tune_name):
     """Check if a tune is referenced by any books or events.
     Returns list of (type, name) tuples describing where the tune is used."""
     results = []
-    if isinstance(tune_name, unicode):
-        # A name from the URL is unicode and the lines read below are
-        # UTF-8 bytes: comparing it to a non-ASCII line (an event title)
-        # raises UnicodeWarning
-        tune_name = tune_name.encode('utf-8')
 
     # Check .book files in db/
     for fn in os.listdir(kDatabaseDir):
         if fn.endswith('.book'):
-            with open(os.path.join(kDatabaseDir, fn)) as f:
+            with OpenText(os.path.join(kDatabaseDir, fn)) as f:
                 for line in f:
                     if tune_name in line.split():
                         results.append(('book', fn[:-5]))
@@ -2157,7 +2155,7 @@ def TuneInUseBy(tune_name):
             continue
         for fn in os.listdir(dirname):
             if fn.endswith('.evt'):
-                with open(os.path.join(dirname, fn)) as f:
+                with OpenText(os.path.join(dirname, fn)) as f:
                     for line in f:
                         line = line.strip()
                         if tune_name in line.split('&'):
@@ -2211,11 +2209,11 @@ def DeleteEvent(sid, undelete=False):
     if not os.path.exists(fn1):
         return
 
-    f = open(fn1, 'r')
+    f = OpenText(fn1)
     txt = f.read()
     f.close()
     
-    f = open(fn2, 'w')
+    f = OpenText(fn2, 'w')
     f.write(txt)
     f.close()
     
@@ -2333,7 +2331,7 @@ def ABCToPostscript(abc, svg=False, eps=False, target=None, width=None, subject=
     those count as success, as they always have."""
 
     f, fn = tempfile.mkstemp(suffix='.abc')
-    f = os.fdopen(f, 'w')
+    f = io.open(f, 'w', encoding='utf-8', newline='\n')
     f.write(abc)
     f.close()
 
@@ -2394,7 +2392,7 @@ def _RunTool(argv):
                                 env=env, close_fds=True)
     except OSError as e:
         return -1, 'could not run %s: %s' % (argv[0], e)
-    output = proc.communicate()[0]
+    output = proc.communicate()[0].decode('utf-8', 'replace')
     return proc.returncode, output
 
 # Every gs run starts with these: -dSAFER keeps PostScript from reading or
@@ -2518,7 +2516,8 @@ def IsRendererNewer(fn):
 kCGI = False
 
 def WriteFileAtomic(path, data):
-    """Write data (a byte string) to path through a temp file renamed over
+    """Write data (a str, written as UTF-8 with no newline translation,
+    like OpenText; bytes are written as they are) to path through a temp file renamed over
     it, so an error partway through (a full disk, say) leaves the old file
     whole and a reader never sees a half-written one.  The temp file,
     <path>.<pid>.tmp, holds the pid so two processes writing the same file
@@ -2528,6 +2527,8 @@ def WriteFileAtomic(path, data):
     like a newly created file; fixperms.py sets owner and group hourly."""
     tmp = '%s.%d.tmp' % (path, os.getpid())
     try:
+        if isinstance(data, str):
+            data = data.encode('utf-8')
         f = open(tmp, 'wb')
         try:
             f.write(data)
@@ -2548,11 +2549,11 @@ kDataErrors = (SystemExit, CDataError)
 
 # Characters that start a new line in one of our line-based data files
 # (.spec, .evt, .profile, .token, email.conf, request files) or that some
-# reader of them (str/unicode.splitlines, a text editor) treats as a line
+# reader of them (str.splitlines, a text editor) treats as a line
 # break.  A value holding one could forge extra lines: an owner: or W:
 # field, a token's permission level, an admin_emails= entry.
-kLineBreakChars = (u'\r', u'\n', u'\x0b', u'\x0c', u'\x1c', u'\x1d',
-                   u'\x1e', u'\x85', unichr(0x2028), unichr(0x2029))
+kLineBreakChars = ('\r', '\n', '\x0b', '\x0c', '\x1c', '\x1d',
+                   '\x1e', '\x85', '\u2028', '\u2029')
 
 
 class CLineBreakError(ValueError):
@@ -2563,20 +2564,10 @@ class CLineBreakError(ValueError):
         self.what = what
 
 def HasLineBreak(value):
-    """True if value (str or unicode; None counts as empty) holds any
+    """True if value (a str; None counts as empty) holds any
     character in kLineBreakChars."""
-    if not value or not isinstance(value, basestring):
+    if not value or not isinstance(value, str):
         return False
-    if isinstance(value, str):
-        # \x85 is a valid byte inside UTF-8 sequences, so only check the
-        # ASCII break characters on byte strings, and the rest after
-        # decoding when the bytes are UTF-8.
-        if any(c in value for c in '\r\n\x0b\x0c\x1c\x1d\x1e'):
-            return True
-        try:
-            value = value.decode('utf-8')
-        except UnicodeDecodeError:
-            return False
     return any(c in value for c in kLineBreakChars)
 
 def CheckSingleLine(value, what='value'):
@@ -2612,7 +2603,7 @@ _kSafeNameRe = _re.compile(r'^[A-Za-z0-9_-]{1,100}$')
 
 def IsSafeName(name):
     """True if name is a valid tune or event file name (see _kSafeNameRe)."""
-    return isinstance(name, basestring) and bool(_kSafeNameRe.match(name))
+    return isinstance(name, str) and bool(_kSafeNameRe.match(name))
 
 _gWarnedUnsafe = set()
 
@@ -2623,7 +2614,7 @@ def WarnUnsafeName(kind, name, dirname, exts):
     the rule shows up in the log instead of silently vanishing.  Names
     that couldn't be a plain file in dirname are ignored, and nothing is
     returned, so a request can't use this to probe the file system."""
-    if not isinstance(name, basestring) or not name or '\x00' in name \
+    if not isinstance(name, str) or not name or '\x00' in name \
        or name in ('.', '..') or os.path.basename(name) != name:
         return
     for ext in exts:
@@ -2649,7 +2640,7 @@ def SafeJoin(base, *parts):
     result, with symlinks and '..' resolved, is inside base.  Use it for
     every file path built from request data."""
     for part in parts:
-        if not isinstance(part, basestring) or not part or '\x00' in part \
+        if not isinstance(part, str) or not part or '\x00' in part \
            or os.path.isabs(part):
             raise CUnsafePathError('Unsafe path: %r' % (part,))
     real_base = os.path.realpath(base)

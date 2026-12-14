@@ -42,7 +42,9 @@ echo ""
 # data_pull_keeping_edits in data-preserve.sh), and fixperms runs before
 # that so maint owns, and can read, the files apache created.
 
-PYTHON=/home/maint/music/bin/python2.7
+# The site's interpreter: the Python 3.11 venv (the 2.7 prefix's
+# bin/python2.7 is what the tag py2-final ran on)
+PYTHON=/home/maint/music/py3/bin/python3
 # Root runs fixperms.py with the system Python, never maint's interpreter
 # (which maint could replace), isolated (-I: no environment, user
 # site-packages or script directory on sys.path) and writing no .pyc (-B)
@@ -107,8 +109,9 @@ echo ""
 # ── Compile Python as maint ───────────────────────────────────
 # Apache can't write in src/ or website/, so it can't cache compiled code
 # itself: compile it here, after fixperms removed any .pyc not owned by
-# maint, so each CGI request loads .pyc files instead of compiling.  The
-# ai_*.py scripts are Python 3 (ai_venv) and are not compiled here.
+# maint, so each CGI request loads .pyc files instead of compiling.
+# Python 3 writes them to __pycache__/ beside each source file.  The
+# ai_*.py scripts run on the AI venv's own Python and are not compiled here.
 
 if [ "$TEST_MODE" = true ]; then
   echo "# Would run: $PYTHON -m compileall -q -l . website"

@@ -7,6 +7,7 @@ No real mail is sent (_SendEmail is stubbed), no network is used (curl is
 replaced by a fake Popen and only IP-literal URLs reach it), and every data
 file written goes to a temporary directory."""
 
+import io
 import json
 import os
 import sys
@@ -93,15 +94,15 @@ class CSecurityTestBase(unittest.TestCase):
 class CLineBreakSanitizerTests(unittest.TestCase):
 
   def test_plain_values_pass(self):
-    for value in ('Tuesday Jam', u'Caf\xe9 night', u'\xc5se'.encode('utf-8'),
-                  u'…'.encode('utf-8'), '', None, 3):
+    # U+2026 and U+0145 hold the bytes \x85 in UTF-8, but aren't line breaks
+    for value in ('Tuesday Jam', 'Caf\xe9 night', '\xc5se', '…', 'Ņ',
+                  '', None, 3):
       self.assertFalse(utils.HasLineBreak(value), repr(value))
       self.assertEqual(utils.CheckSingleLine(value, 'x'), value)
 
   def test_line_breaks_refused(self):
     for value in ('a\nb', 'a\rb', 'a\r\nb', 'a\x0bb', 'a\x0cb', 'a\x1eb',
-                  u'a\x85b', u'a b', u'a b',
-                  u'a b'.encode('utf-8'), u'a\nb'):
+                  'a\x85b', 'a\u2028b', 'a\u2029b', 'a\nb'):
       self.assertTrue(utils.HasLineBreak(value), repr(value))
       self.assertRaises(utils.CLineBreakError, utils.CheckSingleLine, value, 'x')
 
@@ -156,7 +157,7 @@ class CTokenInjectionTests(CSecurityTestBase):
     # (SafeLocalPath) before it reaches the token file
     resp = self._Post('/auth/send', data={
       'email': 'user@example.com', 'target': self.kForgedTarget})
-    self.assertIn('"ok": true', resp.data)
+    self.assertTrue(json.loads(resp.data)['ok'])
     files = self._TokenFiles()
     self.assertEqual(len(files), 1)
     token = files[0][:-len('.token')]
@@ -166,14 +167,14 @@ class CTokenInjectionTests(CSecurityTestBase):
   def test_auth_send_refuses_injected_email(self):
     resp = self._Post('/auth/send', data={
       'email': 'user@example.com\r\nadmin', 'target': '/events'})
-    self.assertIn('"ok": false', resp.data)
+    self.assertFalse(json.loads(resp.data)['ok'])
     self.assertEqual(self._TokenFiles(), [])
     self.assertEqual(self.fMail, [])
 
   def test_auth_send_plain_request_sends_stubbed_mail(self):
     resp = self._Post('/auth/send', data={
       'email': 'user@example.com', 'target': '/events'})
-    self.assertIn('"ok": true', resp.data)
+    self.assertTrue(json.loads(resp.data)['ok'])
     self.assertEqual(len(self._TokenFiles()), 1)
     self.assertEqual(len(self.fMail), 1)
     self.assertEqual(self.fMail[0][0][0], 'user@example.com')
@@ -203,9 +204,9 @@ class CProfileInjectionTests(CSecurityTestBase):
     import json
     self._LogIn()
     resp = self._Post('/ajax/profile/display-name', data=json.dumps(
-      {'display_name': u'Jos\xe9'}), content_type='application/json')
+      {'display_name': 'Jos\xe9'}), content_type='application/json')
     self.assertTrue(json.loads(resp.data)['ok'])
-    self.assertEqual(tunejam.GetDisplayName('user@example.com'), 'Jos\xc3\xa9')
+    self.assertEqual(tunejam.GetDisplayName('user@example.com'), 'Jos\xe9')
 
 
 class CEventAndSpecInjectionTests(CSecurityTestBase):
@@ -391,7 +392,7 @@ class CFakePopen(object):
     class CProc(object):
       returncode = 0
       def communicate(self):
-        return owner.fOutputs.pop(0), ''
+        return owner.fOutputs.pop(0).encode('utf-8'), b''
     return CProc()
 
 
@@ -504,12 +505,13 @@ class CSecretKeyTests(CSecurityTestBase):
     import time
     class CFakeApp(object):
       secret_key = signing_key
+      config = {'SECRET_KEY_FALLBACKS': None}
     iface = tunejam.app.session_interface
     serializer = iface.get_signing_serializer(CFakeApp())
     cookie = serializer.dumps({'email': 'admin@example.com',
                                'permission_level': 'admin',
                                'login_time': time.time()})
-    name = tunejam.app.session_cookie_name
+    name = tunejam.app.config['SESSION_COOKIE_NAME']
     with tunejam.app.test_request_context(
         '/', headers={'Cookie': '%s=%s' % (name, cookie)}):
       sess = iface.open_session(tunejam.app, tunejam.request)
@@ -574,17 +576,18 @@ class CEscapeHelperTests(unittest.TestCase):
   def test_esc(self):
     self.assertEqual(tunejam.Esc('<a href="x">\'&'), '&lt;a href=&quot;x&quot;&gt;&#39;&amp;')
     self.assertEqual(tunejam.Esc(None), '')
-    self.assertEqual(tunejam.Esc(u'Caf\xe9'), 'Caf\xc3\xa9')
+    self.assertEqual(tunejam.Esc('Caf\xe9'), 'Caf\xe9')
+    self.assertEqual(tunejam.Esc(b'Caf\xc3\xa9'), 'Caf\xe9')
     self.assertEqual(tunejam.Esc(3), '3')
 
   def test_jsstring_cannot_end_script(self):
-    s = tunejam.JSString('</script><script>alert(1)</script>"\'&' + u' ')
+    s = tunejam.JSString('</script><script>alert(1)</script>"\'&' + '\u2028\xe9')
     self.assertNotIn('<', s)
     self.assertNotIn('>', s)
     self.assertNotIn('&', s)
-    self.assertNotIn(u' ', s.decode('ascii'))
+    self.assertTrue(s.isascii(), s)
     import json
-    self.assertEqual(json.loads(s), u'</script><script>alert(1)</script>"\'& ')
+    self.assertEqual(json.loads(s), '</script><script>alert(1)</script>"\'&\u2028\xe9')
 
   def test_sanitize_inline_keeps_only_bare_inline_tags(self):
     out = tunejam.SanitizeInlineHTML('a <i>b</i><br><BR/> <script>x</script> '
@@ -605,7 +608,7 @@ class CEscapeHelperTests(unittest.TestCase):
   def test_one_line_header(self):
     self.assertEqual(tunejam._OneLineHeader('Edit: a\r\nBcc: x@example.com'),
                      'Edit: a Bcc: x@example.com')
-    self.assertEqual(tunejam._OneLineHeader(u'a b'), u'a b')
+    self.assertEqual(tunejam._OneLineHeader('a\u2028b\x85c'), 'a b c')
     self.assertEqual(tunejam._OneLineHeader('plain'), 'plain')
 
 
@@ -616,7 +619,7 @@ class CStoredXSSTests(CWebTestBase):
   def test_event_title_escaped_on_event_and_events_pages(self):
     self._Event(title='Jam ' + self.kPayload)
     for path in ('/events', '/event/evt', '/watch/evt'):
-      body = self.fClient.get(path).data
+      body = self.fClient.get(path).get_data(as_text=True)
       self.assertNotIn('<script>window.x', body, path)
       self.assertNotIn('<img src=x', body, path)
       self.assertIn('&lt;script&gt;window.x=1', body, path)
@@ -624,7 +627,7 @@ class CStoredXSSTests(CWebTestBase):
   def test_event_title_escaped_for_editor(self):
     self._Event(title='Jam ' + self.kPayload)
     self._LogIn()
-    body = self.fClient.get('/event/evt').data
+    body = self.fClient.get('/event/evt').get_data(as_text=True)
     self.assertNotIn('<script>window.x', body)
     self.assertNotIn('<img src=x', body)
 
@@ -635,10 +638,10 @@ class CStoredXSSTests(CWebTestBase):
                url='javascript:alert(1)\nhttps://example.com/ok', ref='R ' + self.kPayload)
     for path in ('/tune/sectest', '/index/title', '/index/author', '/index/origin',
                  '/sets', '/dev'):
-      body = self.fClient.get(path).data
+      body = self.fClient.get(path).get_data(as_text=True)
       self.assertNotIn('<script>window.x', body, path)
       self.assertNotIn('<img src=x', body, path)
-    body = self.fClient.get('/tune/sectest').data
+    body = self.fClient.get('/tune/sectest').get_data(as_text=True)
     self.assertIn('Kept <i>this</i>', body)
     self.assertNotIn('href="javascript:', body)
     self.assertIn('href="https://example.com/ok"', body)
@@ -647,9 +650,9 @@ class CStoredXSSTests(CWebTestBase):
     self._Tune(history='</textarea><script>window.x=1</script>',
                raw_notes='|AB</script><script>window.x=2</script>|\n')
     self._LogIn()
-    body = self.fClient.get('/tune/sectest/edit').data
+    body = self.fClient.get('/tune/sectest/edit').get_data(as_text=True)
     self.assertNotIn('<script>window.x', body)
-    body = self.fClient.get('/tune/sectest').data
+    body = self.fClient.get('/tune/sectest').get_data(as_text=True)
     self.assertNotIn('</script><script>window.x=2', body)
 
   def test_display_name_escaped(self):
@@ -659,14 +662,14 @@ class CStoredXSSTests(CWebTestBase):
     tunejam._WriteProfile(profile)
     uid = tunejam._ProfileHash('user@example.com')
     for path in ('/profile/%s' % uid, '/events'):
-      body = self.fClient.get(path).data
+      body = self.fClient.get(path).get_data(as_text=True)
       self.assertNotIn('<script>window.x', body, path)
       self.assertNotIn('<img src=x', body, path)
 
   def test_authorize_target_cannot_break_out_of_script(self):
-    body = self.fClient.get('/authorize/events";alert(1);"').data
+    body = self.fClient.get('/authorize/events";alert(1);"').get_data(as_text=True)
     self.assertNotIn('";alert(1);"', body)
-    body = self.fClient.get('/authorize/x</script><script>alert(1)</script>').data
+    body = self.fClient.get('/authorize/x</script><script>alert(1)</script>').get_data(as_text=True)
     self.assertNotIn('<script>alert(1)', body)
 
   def test_bad_route_names_are_404(self):
@@ -716,7 +719,7 @@ class CCSRFTests(CWebTestBase):
 
   def test_pages_carry_token_in_meta_and_post_forms(self):
     self._LogIn()
-    body = self.fClient.get('/events').data
+    body = self.fClient.get('/events').get_data(as_text=True)
     import re
     m = re.search(r'<meta name="csrf-token" content="([0-9a-f]{48})">', body)
     self.assertTrue(m)
@@ -772,9 +775,9 @@ class CPostOnlyDeleteTests(CWebTestBase):
     self.assertEqual(self.fClient.get(tunejam.kAdminRoute + '/rebuild-books').status_code, 405)
     self.assertTrue(os.path.exists(marker))
     resp = self._Post(tunejam.kAdminRoute + '/clear-cache/tune')
-    self.assertIn('Cache Cleared', resp.data)
+    self.assertIn('Cache Cleared', resp.get_data(as_text=True))
     self.assertFalse(os.path.exists(marker))
-    body = self.fClient.get(tunejam.kAdminRoute).data
+    body = self.fClient.get(tunejam.kAdminRoute).get_data(as_text=True)
     self.assertIn('href="%s/clear-cache/tune" data-post="1"' % tunejam.kAdminRoute, body)
 
   def _EventWithSets(self, sets=('a&b', 'c'), on_air=0):
@@ -851,7 +854,7 @@ class CPostOnlyDeleteTests(CWebTestBase):
   def test_event_page_links_post(self):
     self._EventWithSets(on_air=1)
     self._LogIn()
-    body = self.fClient.get('/event/evt').data
+    body = self.fClient.get('/event/evt').get_data(as_text=True)
     self.assertIn('href="/event/evt/status/off-air" data-post="1"', body)
     self.assertIn('href="/event/evt/select/random" data-post="1"', body)
     self.assertIn('href="/event/evt/select/oldest" data-post="1"', body)
@@ -875,14 +878,14 @@ class CPathTests(CWebTestBase):
       self.assertFalse(utils.IsSafeName(bad), repr(bad))
 
   def test_create_event_name_stays_in_events_dir(self):
-    for title in ('/ etc / passwd', '../../ x', u'\xc9t\xe9 jam'.encode('utf-8'),
-                  u'\xc9t\xe9 jam', '!!! ???'):
+    for title in ('/ etc / passwd', '../../ x',
+                  '\xc9t\xe9 jam', '!!! ???'):
       name = utils.CreateEvent(title, owner='user@example.com')
       self.assertTrue(utils.IsSafeName(name), repr(name))
       self.assertTrue(os.path.exists(os.path.join(utils.kEventsLoc, name + '.evt')))
 
   def _CaptureStderr(self):
-    from StringIO import StringIO
+    from io import StringIO
     err = StringIO()
     self.fPatch.Set(sys, 'stderr', err)
     self.fPatch.Set(utils, '_gWarnedUnsafe', set())
@@ -950,27 +953,25 @@ class CPathTests(CWebTestBase):
     self.assertEqual(self.fClient.get('/js/login.js').status_code, 200)
 
   def test_recording_upload_refuses_bad_name_and_type(self):
-    from StringIO import StringIO
     self._Tune(owner='user@example.com')
     self._LogIn()
     resp = self._Post('/ajax/recording/upload', data={
-      'tune': '../../x', 'is_new': '0', 'file': (StringIO('x'), 'a.wav')})
+      'tune': '../../x', 'is_new': '0', 'file': (io.BytesIO(b'x'), 'a.wav')})
     self.assertEqual(resp.status_code, 400)
     resp = self._Post('/ajax/recording/upload', data={
-      'tune': 'sectest', 'is_new': '0', 'file': (StringIO('x'), 'a.m3u8')})
+      'tune': 'sectest', 'is_new': '0', 'file': (io.BytesIO(b'x'), 'a.m3u8')})
     self.assertEqual(resp.status_code, 400)
     resp = self._Post('/ajax/recording/undo', data={'tune': '../x', 'is_new': '1'})
     self.assertEqual(resp.status_code, 400)
 
   def test_is_new_upload_cannot_replace_someone_elses_recording(self):
-    from StringIO import StringIO
     self._Tune(owner='other@example.com')
     rec = os.path.join(utils.kRecordingsDir, 'sectest.mp3')
     with open(rec, 'w') as f:
       f.write('original')
     self._LogIn('user@example.com')
     resp = self._Post('/ajax/recording/upload', data={
-      'tune': 'sectest', 'is_new': '1', 'file': (StringIO('x'), 'a.wav')})
+      'tune': 'sectest', 'is_new': '1', 'file': (io.BytesIO(b'x'), 'a.wav')})
     self.assertEqual(resp.status_code, 403)
     resp = self._Post('/ajax/recording/undo', data={'tune': 'sectest', 'is_new': '1'})
     self.assertEqual(resp.status_code, 403)
@@ -984,12 +985,11 @@ class CPathTests(CWebTestBase):
     class CFakeProc(object):
       returncode = 1
       def communicate(self):
-        return '', 'stopped'
+        return b'', b'stopped'
     import subprocess
     self.fPatch.Set(subprocess, 'Popen', lambda cmd, **kw: calls.append(cmd) or CFakeProc())
-    from StringIO import StringIO
     self._Post('/ajax/recording/upload', data={
-      'tune': 'sectest', 'is_new': '0', 'file': (StringIO('x'), 'a.wav')})
+      'tune': 'sectest', 'is_new': '0', 'file': (io.BytesIO(b'x'), 'a.wav')})
     self.assertEqual(len(calls), 1)
     cmd = calls[0]
     self.assertEqual(cmd[cmd.index('-protocol_whitelist') + 1], 'file')
@@ -999,11 +999,12 @@ class CPathTests(CWebTestBase):
 
 
 class CNonASCIIEventTests(CWebTestBase):
-  """Flask hands form and JSON values to the views as unicode, while
-  titles read back from the .evt files are UTF-8 byte strings."""
+  """Non-ASCII titles and descriptions from forms and JSON survive the
+  trip through the .evt file (written as UTF-8) and back into pages and
+  the notification log."""
 
-  kTitle = u'\xc9t\xe9 jam'
-  kRenamed = u'F\xeate d\'hiver'
+  kTitle = '\xc9t\xe9 jam'
+  kRenamed = 'F\xeate d\'hiver'
 
   def setUp(self):
     CWebTestBase.setUp(self)
@@ -1019,6 +1020,10 @@ class CNonASCIIEventTests(CWebTestBase):
     event.ReadEvent()
     return event
 
+  def _EventBytes(self, sid):
+    with open(os.path.join(utils.kEventsLoc, sid + '.evt'), 'rb') as f:
+      return f.read()
+
   def test_create_redirects_to_new_event(self):
     # The create POST redirects to the event's own address, so reloading
     # the page shows the event instead of creating a duplicate
@@ -1030,7 +1035,7 @@ class CNonASCIIEventTests(CWebTestBase):
                     resp.headers['Location'])
     resp = self.fClient.get('/event/%s' % sid)
     self.assertEqual(resp.status_code, 200)
-    self.assertIn('Winter Jam', resp.data)
+    self.assertIn('Winter Jam', resp.get_data(as_text=True))
     self.assertEqual([fn for fn in os.listdir(utils.kEventsLoc) if fn.endswith('.evt')],
                      [sid + '.evt'])
 
@@ -1039,41 +1044,44 @@ class CNonASCIIEventTests(CWebTestBase):
     resp = self._Post('/event', data={'title': self.kTitle})
     self.assertEqual(resp.status_code, 303)
     sid = utils.ReadEventOrder()['active'][-1]
-    self.assertEqual(self._ReadEvent(sid).title, self.kTitle.encode('utf-8'))
+    self.assertEqual(self._ReadEvent(sid).title, self.kTitle)
+    # On disk as UTF-8, as Python 2 wrote it
+    self.assertTrue(self._EventBytes(sid).startswith(self.kTitle.encode('utf-8') + b'\n'))
 
     resp = self._Post('/event/%s/rename' % sid, data={'title': self.kRenamed})
     self.assertEqual(resp.status_code, 303)
-    self.assertEqual(self._ReadEvent(sid).title, self.kRenamed.encode('utf-8'))
+    self.assertEqual(self._ReadEvent(sid).title, self.kRenamed)
 
-    # The description arrives as unicode while the title is read back
-    # from the file as UTF-8 bytes
     resp = self._Post('/ajax/event/%s/description' % sid,
-                      data=json.dumps({'description': u'Caf\xe9\nsecond line'}),
+                      data=json.dumps({'description': 'Caf\xe9\nsecond line'}),
                       content_type='application/json')
     self.assertEqual(resp.status_code, 200)
-    self.assertEqual(self._ReadEvent(sid).description,
-                     u'Caf\xe9\nsecond line'.encode('utf-8'))
+    self.assertEqual(self._ReadEvent(sid).description, 'Caf\xe9\nsecond line')
+    self.assertIn('description:Caf\xe9\\nsecond line'.encode('utf-8'), self._EventBytes(sid))
 
-    resp = self._Post('/event/%s/duplicate' % sid, data={'title': self.kTitle + u' 2'})
+    resp = self._Post('/event/%s/duplicate' % sid, data={'title': self.kTitle + ' 2'})
     self.assertEqual(resp.status_code, 303)
     new_sid = resp.headers['Location'].rstrip('/').split('/')[-1]
-    self.assertEqual(self._ReadEvent(new_sid).title, (self.kTitle + u' 2').encode('utf-8'))
+    self.assertEqual(self._ReadEvent(new_sid).title, self.kTitle + ' 2')
 
     for path in ('/event/%s' % sid, '/events'):
       resp = self.fClient.get(path)
       self.assertEqual(resp.status_code, 200, path)
-      self.assertIn(self.kRenamed.encode('utf-8'), resp.data.replace('&#39;', "'"), path)
+      self.assertIn('charset=utf-8', resp.headers['Content-Type'], path)
+      # The page's bytes hold the title as UTF-8
+      self.assertIn(self.kRenamed.encode('utf-8'), resp.data.replace(b'&#39;', b"'"), path)
 
-    with open(self.fLog) as f:
+    with open(self.fLog, 'rb') as f:
       log = f.read()
     self.assertIn(self.kRenamed.encode('utf-8'), log)
 
 
 class CNonASCIIMixTests(CWebTestBase):
-  """Pages and mail that put values read from data files (UTF-8 bytes)
-  beside request, URL and JSON values (unicode), with non-ASCII in both."""
+  """Pages and mail that put values read from data files beside request,
+  URL and JSON values, with non-ASCII in both: each reaches the page as
+  the same text, and the page and mail as UTF-8."""
 
-  kText = u'\xc9t\xe9 Caf\xe9'
+  kText = '\xc9t\xe9 Caf\xe9'
 
   def setUp(self):
     CWebTestBase.setUp(self)
@@ -1082,7 +1090,6 @@ class CNonASCIIMixTests(CWebTestBase):
     self.fPatch.Set(tunejam, 'kNotesDir', os.path.join(self.fTmp, 'notes'))
     self.fPatch.Set(tunejam, 'kPublishRequestDir', os.path.join(self.fTmp, 'publish-requests'))
     self.fPatch.Set(tunejam, 'kEditorRequestDir', os.path.join(self.fTmp, 'editor-requests'))
-    self.fUtf8 = self.kText.encode('utf-8')
 
   def _PostJSON(self, path, data):
     return self._Post(path, data=json.dumps(data), content_type='application/json')
@@ -1091,94 +1098,101 @@ class CNonASCIIMixTests(CWebTestBase):
     resp = self.fClient.get(path)
     self.assertEqual(resp.status_code, 200, path)
     for text in expected:
-      self.assertIn(text, resp.data, path)
+      self.assertIn(text, resp.get_data(as_text=True), path)
+      self.assertIn(text.encode('utf-8'), resp.data, path)
     return resp
 
   def test_notes_with_non_ascii_text_and_display_name(self):
-    # Note text is stored as JSON (unicode when read) and the display
-    # name in the .profile file (bytes when read)
-    self._Tune('ete', title=self.fUtf8)
-    event = self._Event('evt', title=self.fUtf8)
+    # Note text is stored as JSON and the display name in the .profile file
+    self._Tune('ete', title=self.kText)
+    event = self._Event('evt', title=self.kText)
     event.sets = ['ete']
     event.WriteEvent()
     self._LogIn('user@example.com', 'admin')
-    resp = self._PostJSON('/ajax/profile/display-name', {'display_name': self.kText + u' Name'})
+    resp = self._PostJSON('/ajax/profile/display-name', {'display_name': self.kText + ' Name'})
     self.assertEqual(resp.status_code, 200)
+    with open(tunejam._ProfilePath('user@example.com'), 'rb') as f:
+      self.assertIn(('display_name=%s Name\n' % self.kText).encode('utf-8'), f.read())
     for target_type, target_id in (('tune', 'ete'), ('event', 'evt'), ('set_tune', 'ete:ete')):
       resp = self._PostJSON('/ajax/notes/add', {'target_type': target_type, 'target_id': target_id,
-                                                'text': self.kText + u' <note>', 'event_sid': 'evt'})
+                                                'text': self.kText + ' <note>', 'event_sid': 'evt'})
       self.assertTrue(json.loads(resp.data)['ok'])
-    note = self.fUtf8 + ' &lt;note&gt;'
-    self._AssertPage('/tune/ete', note, self.fUtf8 + ' Name')
-    self._AssertPage('/event/evt', note, self.fUtf8 + ' Name')
+    note = self.kText + ' &lt;note&gt;'
+    self._AssertPage('/tune/ete', note, self.kText + ' Name')
+    self._AssertPage('/event/evt', note, self.kText + ' Name')
     self._AssertPage('/sets/ete', note)
     self._AssertPage('/sets/ete&event=evt', note)
 
   def test_non_ascii_coowner_email(self):
-    # The co-owner is read back from the .evt file as UTF-8 bytes and
-    # its profile hash must not fail to encode them
-    self._Event('evt', title=self.fUtf8)
+    # The co-owner is read back from the .evt file, and its profile hash
+    # is of the address's UTF-8
+    self._Event('evt', title=self.kText)
     self._LogIn('user@example.com', 'admin')
     resp = self._Post('/event/evt/settings', data={'action': 'add_coowner',
-                                                   'email': self.kText + u'@example.com'})
+                                                   'email': self.kText + '@example.com'})
     self.assertEqual(resp.status_code, 303)
-    self._AssertPage('/event/evt', (self.kText.lower() + u'@example.com').encode('utf-8'))
-    self.assertEqual(tunejam._ProfileHash(self.kText + u'@x.org'),
-                     tunejam._ProfileHash((self.kText + u'@x.org').encode('utf-8')))
+    self._AssertPage('/event/evt', self.kText.lower() + '@example.com')
+    import hashlib
+    self.assertEqual(tunejam._ProfileHash(self.kText + '@x.org'),
+                     hashlib.md5((self.kText.lower() + '@x.org').encode('utf-8')).hexdigest())
 
   def test_non_ascii_set_title_and_edit_link(self):
-    import urllib
-    self._Tune('ete', title=self.fUtf8)
+    from urllib.parse import quote
+    self._Tune('ete', title=self.kText)
     self._LogIn('user@example.com', 'admin')
-    title = urllib.quote(self.fUtf8)
-    self._AssertPage('/sets/ete&title=' + title, self.fUtf8, '/tune/ete/edit?return=')
-    self._AssertPage('/tune/ete/edit?return=' + urllib.quote('/sets/ete&title=' + title, safe=''),
-                     urllib.quote('/sets/ete&title=' + title, safe=''))
+    title = quote(self.kText)
+    self.assertEqual(title, quote(self.kText.encode('utf-8')))
+    self._AssertPage('/sets/ete&title=' + title, self.kText, '/tune/ete/edit?return=')
+    self._AssertPage('/tune/ete/edit?return=' + quote('/sets/ete&title=' + title, safe=''),
+                     quote('/sets/ete&title=' + title, safe=''))
 
-  def test_request_mails_mix_title_bytes_and_form_unicode(self):
+  def test_request_mails_mix_file_and_form_text(self):
     self._LogIn('reg@example.com', 'regular')
     self._PostJSON('/ajax/profile/display-name', {'display_name': self.kText})
-    self._Event('evt', title=self.fUtf8, owner='reg@example.com', private=1)
+    self._Event('evt', title=self.kText, owner='reg@example.com', private=1)
     self._Post('/event/evt/settings', data={'action': 'toggle_private'})
     self._PostJSON('/ajax/profile/request-editor', {})
     self._LogIn('user@example.com', 'admin')
     self._PostJSON(tunejam.kAdminRoute + '/publish/deny',
-                   {'event_sid': 'evt', 'notes': self.kText + u' notes'})
+                   {'event_sid': 'evt', 'notes': self.kText + ' notes'})
     self._PostJSON(tunejam.kAdminRoute + '/editor/deny',
-                   {'email': 'reg@example.com', 'notes': self.kText + u' notes'})
+                   {'email': 'reg@example.com', 'notes': self.kText + ' notes'})
     subjects = [args[1] for args, kw in self.fMail]
-    self.assertEqual(subjects, [u'Publish Request: ' + self.kText,
-                                u'Editor Request: ' + self.kText,
-                                u'Publish Request Denied: ' + self.kText,
+    self.assertEqual(subjects, ['Publish Request: ' + self.kText,
+                                'Editor Request: ' + self.kText,
+                                'Publish Request Denied: ' + self.kText,
                                 'Editor Request Denied'])
     for args, kw in self.fMail:
-      self.assertTrue(isinstance(args[2], unicode), args)
-    self.assertIn(self.kText + u' notes', self.fMail[2][0][2])
-    self.assertIn(self.kText + u' notes', self.fMail[3][0][2])
+      self.assertTrue(isinstance(args[2], str), args)
+    self.assertIn(self.kText + ' notes', self.fMail[2][0][2])
+    self.assertIn(self.kText + ' notes', self.fMail[3][0][2])
 
   def _RealSendEmail(self):
     return [v for o, n, v in self.fPatch.fSaved if o is tunejam and n == '_SendEmail'][0]
 
-  def test_send_email_on_linux_gives_python3_unicode(self):
+  def test_send_email_on_linux_script_reads_back_the_text(self):
     # The Linux send script is Python 3 source holding the repr() of
-    # subject and body: the repr() of UTF-8 bytes reads back as mojibake
+    # subject and body, which must read back as the same text
     scripts = []
     class CProc(object):
       returncode = 0
       def communicate(self):
-        return '', ''
+        return b'', b''
     def fake_popen(args, **kw):
       scripts.append(args[-1])
       return CProc()
+    import ast
     import subprocess
     self.fPatch.Set(subprocess, 'Popen', fake_popen)
-    self.fPatch.Set(tunejam.sys, 'platform', 'linux2')
+    self.fPatch.Set(tunejam.sys, 'platform', 'linux')
     self.fPatch.Set(tunejam, 'ReadEmailConfig', lambda: {
       'host': 'smtp.example.com', 'username': 'site@example.com', 'password': 'pw'})
-    self._RealSendEmail()('admin@example.com', 'Digest: ' + self.fUtf8, 'Tune "%s"' % self.fUtf8)
+    self._RealSendEmail()('admin@example.com', 'Digest: ' + self.kText, 'Tune "%s"' % self.kText)
     self.assertEqual(len(scripts), 1)
-    self.assertIn(repr(u'Digest: ' + self.kText), scripts[0])
-    self.assertIn(repr(u'Tune "%s"' % self.kText), scripts[0])
+    literals = [node.value for node in ast.walk(ast.parse(scripts[0]))
+                if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+    self.assertIn('Digest: ' + self.kText, literals)
+    self.assertIn('Tune "%s"' % self.kText, literals)
 
   def test_send_email_on_macos_encodes_utf8(self):
     sent = []
@@ -1197,13 +1211,14 @@ class CNonASCIIMixTests(CWebTestBase):
     self.fPatch.Set(tunejam.sys, 'platform', 'darwin')
     self.fPatch.Set(tunejam, 'ReadEmailConfig', lambda: {
       'host': 'smtp.example.com', 'username': 'site@example.com', 'password': 'pw'})
-    self._RealSendEmail()('admin@example.com', u'Publish: ' + self.kText, self.fUtf8 + ' body')
+    self._RealSendEmail()('admin@example.com', 'Publish: ' + self.kText, self.kText + ' body')
     import email
+    import email.header
     msg = email.message_from_string(sent[0])
     self.assertEqual(msg.get_content_charset(), 'utf-8')
-    self.assertEqual(msg.get_payload(decode=True), self.fUtf8 + ' body')
+    self.assertEqual(msg.get_payload(decode=True), (self.kText + ' body').encode('utf-8'))
     subject = email.header.decode_header(msg['Subject'])[0]
-    self.assertEqual(subject[0].decode(subject[1]), u'Publish: ' + self.kText)
+    self.assertEqual(subject[0].decode(subject[1]), 'Publish: ' + self.kText)
 
 
 class CDecisionMailTests(CWebTestBase):
@@ -1281,7 +1296,7 @@ class CIndexPageTests(CWebTestBase):
     for path in ('/index/key', '/index/sheet/key'):
       resp = self.fClient.get(path)
       self.assertEqual(resp.status_code, 200, path)
-      body = resp.data
+      body = resp.get_data(as_text=True)
       self.assertIn('Keyless Reel', body, path)
       self.assertIn(tunejam.kNoKeyLabel, body, path)
       self.assertIn('Multiple Keys', body, path)
@@ -1339,7 +1354,7 @@ class CSheetMusicPageTests(CWebTestBase):
     resp = self.fClient.get('/sheet/print/withsheet')
     self.assertEqual(resp.status_code, 200)
     self.assertEqual(resp.mimetype, 'application/pdf')
-    self.assertTrue(resp.data.startswith('%PDF'))
+    self.assertTrue(resp.data.startswith(b'%PDF'))
     resp.close()
     resp = self.fClient.get('/sheet/withsheet')
     self.assertEqual(resp.status_code, 200)
@@ -1347,7 +1362,7 @@ class CSheetMusicPageTests(CWebTestBase):
     resp.close()
     resp = self.fClient.get('/sheet/abc/withsheet')
     self.assertEqual(resp.status_code, 200)
-    self.assertIn('With Sheet Reel', resp.data)
+    self.assertIn('With Sheet Reel', resp.get_data(as_text=True))
 
   def test_has_melody(self):
     for notes, expected in (('|ABcd|\n', True), ('|\n', False), ('', False),
@@ -1380,7 +1395,7 @@ class CPageTypeTests(CWebTestBase):
     for path in ('/watch/evt', '/watch/both/evt', '/watch/notes/evt', '/watch/chords/evt'):
       resp = self.fClient.get(path)
       self.assertEqual(resp.status_code, 200, path)
-      self.assertIn('Page Type Reel', resp.data, path)
+      self.assertIn('Page Type Reel', resp.get_data(as_text=True), path)
 
   def test_watch_unknown_type_is_404(self):
     for path in ('/watch/set/evt', '/watch/x/evt'):
@@ -1390,8 +1405,8 @@ class CPageTypeTests(CWebTestBase):
   def test_sets_unknown_pagetype_shows_both(self):
     resp = self.fClient.get('/sets/pt1&pagetype=x&event=evt')
     self.assertEqual(resp.status_code, 200)
-    self.assertIn('Page Type Reel', resp.data)
-    self.assertNotIn('pagetype=x', resp.data)
+    self.assertIn('Page Type Reel', resp.get_data(as_text=True))
+    self.assertNotIn('pagetype=x', resp.get_data(as_text=True))
 
 
 class CSetsSpecArgTests(CWebTestBase):
@@ -1406,9 +1421,9 @@ class CSetsSpecArgTests(CWebTestBase):
   def test_session_is_event(self):
     resp = self.fClient.get('/sets/sa1&session=sevt')
     self.assertEqual(resp.status_code, 200)
-    self.assertIn('Spec Arg Reel', resp.data)
-    self.assertIn('Set from Event', resp.data)
-    self.assertIn('Spec Jam', resp.data)
+    self.assertIn('Spec Arg Reel', resp.get_data(as_text=True))
+    self.assertIn('Set from Event', resp.get_data(as_text=True))
+    self.assertIn('Spec Jam', resp.get_data(as_text=True))
 
   def test_session_print_gets_only_tunes(self):
     calls = []
@@ -1423,7 +1438,7 @@ class CSetsSpecArgTests(CWebTestBase):
   def test_other_options_ignored(self):
     resp = self.fClient.get('/sets/sa1&save=1&foo=bar')
     self.assertEqual(resp.status_code, 200)
-    self.assertIn('Spec Arg Reel', resp.data)
+    self.assertIn('Spec Arg Reel', resp.get_data(as_text=True))
 
   def test_unknown_tune_is_404(self):
     for path in ('/sets/the_wren&session=sevt&print=1', '/sets/sa1&nosuchtune',
@@ -1446,7 +1461,7 @@ class CPrintUnknownNameTests(CWebTestBase):
       f.write('Print Book\nSubtitle\nDate\nContact\n--\n# no sets\n')
     pdf = os.path.join(self.fTmp, 'pbook.pdf')
     with open(pdf, 'wb') as f:
-      f.write('%PDF-1.4\n')
+      f.write(b'%PDF-1.4\n')
     names = []
     def generate(book):
       names.append(book.name)
@@ -1465,7 +1480,7 @@ class CPrintUnknownNameTests(CWebTestBase):
     self._Event(name='pevt', private=1)
     resp = self.fClient.get('/print/event/pevt')
     self.assertEqual(resp.status_code, 200)
-    self.assertIn('This event is private.', resp.data)
+    self.assertIn('This event is private.', resp.get_data(as_text=True))
 
 
 class CUnhandledExceptionLogTests(CWebTestBase):
@@ -1473,7 +1488,7 @@ class CUnhandledExceptionLogTests(CWebTestBase):
   (the Apache error log under CGI) and shows the client none of it"""
 
   def test_traceback_to_stderr_not_client(self):
-    from StringIO import StringIO
+    from io import StringIO
     err = StringIO()
     self.fPatch.Set(sys, 'stderr', err)
     self.fPatch.Set(tunejam.app, 'testing', False)
@@ -1481,10 +1496,10 @@ class CUnhandledExceptionLogTests(CWebTestBase):
     def boom(*args, **kw):
       raise utils.CDataError('Could not find book secret-marker')
     self.fPatch.Set(tunejam, 'get_all_books', boom)
-    resp = self.fClient.get(u'/print')
+    resp = self.fClient.get('/print')
     self.assertEqual(resp.status_code, 500)
-    self.assertNotIn('secret-marker', resp.data)
-    self.assertNotIn('Traceback', resp.data)
+    self.assertNotIn('secret-marker', resp.get_data(as_text=True))
+    self.assertNotIn('Traceback', resp.get_data(as_text=True))
     logged = err.getvalue()
     self.assertIn('tunejam: exception on GET /print', logged)
     self.assertIn('Traceback', logged)
@@ -1534,8 +1549,8 @@ class CQuietBookRegenerationTests(CWebTestBase):
     try:
       os.dup2(outs[0].fileno(), 1)
       os.dup2(outs[1].fileno(), 2)
-      sys.stdout = os.fdopen(os.dup(1), 'w', 0)
-      sys.stderr = os.fdopen(os.dup(2), 'w', 0)
+      sys.stdout = os.fdopen(os.dup(1), 'w', 1)
+      sys.stderr = os.fdopen(os.dup(2), 'w', 1)
       fn()
     finally:
       for f in (sys.stdout, sys.stderr):
@@ -1548,7 +1563,7 @@ class CQuietBookRegenerationTests(CWebTestBase):
     texts = []
     for out in outs:
       out.seek(0)
-      texts.append(out.read())
+      texts.append(out.read().decode('utf-8', 'replace'))
       out.close()
     return texts
 
@@ -1612,7 +1627,7 @@ class CBookStalenessTests(CWebTestBase):
     os.utime(target, (stat.st_atime, stat.st_mtime))
 
   def _Read(self, fn):
-    with open(fn) as f:
+    with open(fn, 'rb') as f:
       return f.read()
 
   def test_force_remakes_up_to_date_book(self):
@@ -1623,9 +1638,9 @@ class CBookStalenessTests(CWebTestBase):
     self.assertTrue(book._GetCacheFile('.pdf')[1])
     # generate only remakes a stale book
     book.GeneratePDF(generate=True)
-    self.assertEqual(self._Read(target), 'old')
+    self.assertEqual(self._Read(target), b'old')
     book.GeneratePDF(generate=True, force=True)
-    self.assertTrue(self._Read(target).startswith('%PDF'))
+    self.assertTrue(self._Read(target).startswith(b'%PDF'))
 
   def test_forced_cron_run_remakes_up_to_date_books(self):
     import allbook
@@ -1634,12 +1649,12 @@ class CBookStalenessTests(CWebTestBase):
     self._MarkOld(target)
     self.assertTrue(allbook.CAllBook()._GetCacheFile('.pdf')[1])
     self.fCrontask.regenerate_books(force=True, log=False)
-    self.assertTrue(self._Read(target).startswith('%PDF'))
+    self.assertTrue(self._Read(target).startswith(b'%PDF'))
 
   def test_tune_leaving_book_makes_it_stale(self):
     import allbook
     target = allbook.CAllBook().GeneratePDF(generate=True)
-    self.assertEqual(self._Read(target + '.tunes'), 'goodreel otherjig\n')
+    self.assertEqual(self._Read(target + '.tunes'), b'goodreel otherjig\n')
     self.assertTrue(allbook.CAllBook()._GetCacheFile('.pdf')[1])
     # Made incomplete, as tully_crine was: no longer one of the book's
     # tunes, so its newer .spec alone wouldn't show the PDF is stale
@@ -1649,7 +1664,7 @@ class CBookStalenessTests(CWebTestBase):
     self.assertEqual(book.AllTunes(), ['goodreel'])
     self.assertFalse(book._GetCacheFile('.pdf')[1])
     book.GeneratePDF(generate=True)
-    self.assertEqual(self._Read(target + '.tunes'), 'goodreel\n')
+    self.assertEqual(self._Read(target + '.tunes'), b'goodreel\n')
     self.assertTrue(allbook.CAllBook()._GetCacheFile('.pdf')[1])
 
   def test_deleted_tune_makes_book_stale(self):
@@ -1730,7 +1745,7 @@ class CReportlabMarkupTests(CWebTestBase):
 
   def test_para_text(self):
     self.assertEqual(utils.ParaText('a <b> & c'), 'a &lt;b&gt; &amp; c')
-    self.assertEqual(utils.ParaText(u'R\xe9el <i>'), u'R\xe9el &lt;i&gt;')
+    self.assertEqual(utils.ParaText('R\xe9el <i>'), 'R\xe9el &lt;i&gt;')
 
   def test_tune_set_card_renders_markup_literally(self):
     tuneset = utils.CTuneSet(['evilreel'], 'Header ' + self.kPayload,
@@ -1800,23 +1815,23 @@ class CRebuildBooksTests(CWebTestBase):
     self._LogIn('admin@example.com', 'admin')
     resp = self._Post(tunejam.kAdminRoute + '/rebuild-books')
     self.assertEqual(self.fStarted, [{'force': True}])
-    self.assertIn('being regenerated in the background', resp.data)
+    self.assertIn('being regenerated in the background', resp.get_data(as_text=True))
 
   def test_button_while_rebuilding_starts_nothing(self):
     self._LogIn('admin@example.com', 'admin')
     self._Lock('flip', self.kOtherUsersPid)
     resp = self._Post(tunejam.kAdminRoute + '/rebuild-books')
     self.assertEqual(self.fStarted, [])
-    self.assertIn('already being rebuilt', resp.data)
+    self.assertIn('already being rebuilt', resp.get_data(as_text=True))
 
   def test_stale_lock_is_ignored(self):
     self._LogIn('admin@example.com', 'admin')
     self._Lock('flip', self._DeadPid())
-    self.assertNotIn('rebuilding', self.fClient.get('/print').data)
+    self.assertNotIn('rebuilding', self.fClient.get('/print').get_data(as_text=True))
     self._Post(tunejam.kAdminRoute + '/rebuild-books')
     self.assertEqual(self.fStarted, [{'force': True}])
     self._Lock('flip', self.kOtherUsersPid)
-    self.assertIn('rebuilding', self.fClient.get('/print').data)
+    self.assertIn('rebuilding', self.fClient.get('/print').get_data(as_text=True))
 
   def test_regenerate_skips_while_another_process_rebuilds(self):
     self._Lock('flip', self.kOtherUsersPid)
@@ -1953,9 +1968,9 @@ class CGhostscriptTests(unittest.TestCase):
                           'tune y: abcm2ps failed: File y.abc\n')
 
   def _CaptureStderr(self, fn):
-    import StringIO
+    import io
     saved = sys.stderr
-    sys.stderr = StringIO.StringIO()
+    sys.stderr = io.StringIO()
     try:
       fn()
       return sys.stderr.getvalue()
@@ -2078,6 +2093,129 @@ class CRateLimitAndCGITests(CWebTestBase):
       source = f.read()
     self.assertNotIn('import cgitb', source)
     self.assertNotIn('cgitb.enable', source)
+
+
+class CPython3DataFormatTests(CWebTestBase):
+  """Data files written under Python 3 are byte for byte what Python 2.7
+  wrote, so the tag py2-final can be rolled back to: floats as Python 2's
+  str() gave them, line endings kept, UTF-8 text."""
+
+  def test_float_text_matches_python2_str(self):
+    # What Python 2.7's str() gives for each
+    for value, py2 in ((1734000000.123456, '1734000000.12'), (5.0, '5.0'), (0.0, '0.0'),
+                       (-3.0, '-3.0'), (12.5, '12.5'), (1e-05, '1e-05'), (1e+20, '1e+20'),
+                       (123456789012345.0, '1.23456789012e+14'), (7, '7')):
+      self.assertEqual(utils.FloatText(value), py2, repr(value))
+
+  def test_event_times_written_as_python2_did(self):
+    event = self._Event('evt')
+    event.sets = ['a&b']
+    event.stats['a&b'] = [1734000000.123456]
+    event.last_active = 1734000001.987654
+    event.WriteEvent()
+    with open(os.path.join(utils.kEventsLoc, 'evt.evt'), 'rb') as f:
+      data = f.read()
+    self.assertIn(b'\nlast_active:1734000001.99\n', data)
+    self.assertTrue(data.endswith(b'\na&b\n  1734000000.12'), data)
+
+  def test_token_time_written_as_python2_did(self):
+    token = tunejam.GenerateToken('user@example.com', '/events', 'regular')
+    with open(os.path.join(tunejam.kTokenDir, token + '.token'), 'rb') as f:
+      lines = f.read().split(b'\n')
+    self.assertRegex(lines[2].decode('ascii'), r'^\d{10}\.\d{1,2}$')
+
+  def test_open_text_keeps_crlf_and_reads_utf8(self):
+    path = os.path.join(self.fTmp, 'x.spec')
+    with open(path, 'wb') as f:
+      f.write(b'T:Caf\xc3\xa9\r\nC:reel\r\n')
+    with utils.OpenText(path) as f:
+      lines = f.readlines()
+    self.assertEqual(lines, ['T:Caf\xe9\r\n', 'C:reel\r\n'])
+    with utils.OpenText(path, 'w') as f:
+      f.writelines(lines)
+    with open(path, 'rb') as f:
+      self.assertEqual(f.read(), b'T:Caf\xc3\xa9\r\nC:reel\r\n')
+
+  def test_open_text_reads_a_stray_byte_as_replacement(self):
+    path = os.path.join(self.fTmp, 'bad.spec')
+    with open(path, 'wb') as f:
+      f.write(b'T:Caf\xe9\n')
+    with utils.OpenText(path) as f:
+      self.assertEqual(f.read(), 'T:Caf�\n')
+
+  def test_spec_with_crlf_rewritten_unchanged(self):
+    self._Tune('crlf', title='Caf\xe9 Reel')
+    spec = os.path.join(utils.kDatabaseDir, 'crlf.spec')
+    with open(spec, 'rb') as f:
+      data = f.read()
+    with open(spec, 'wb') as f:
+      f.write(data.replace(b'\n', b'\r\n'))
+    with open(spec, 'rb') as f:
+      before = f.read()
+    tune = utils.CTune('crlf')
+    tune.ReadDatabase()
+    tune.WriteChords('| D | A |\n')
+    with open(spec, 'rb') as f:
+      after = f.read()
+    # Everything before the chords is kept as it was, \r\n and UTF-8
+    head = before[:before.index(b'--\r\n', before.index(b'--\r\n') + 1) + 4]
+    self.assertTrue(after.startswith(head), (head, after))
+    self.assertIn('T:Caf\xe9 Reel\r\n'.encode('utf-8'), after)
+    self.assertTrue(after.endswith(b'| D | A |\n'), after)
+
+  def test_write_file_atomic_takes_str_and_bytes(self):
+    path = os.path.join(self.fTmp, 'w.txt')
+    utils.WriteFileAtomic(path, 'Caf\xe9\n')
+    with open(path, 'rb') as f:
+      self.assertEqual(f.read(), b'Caf\xc3\xa9\n')
+    utils.WriteFileAtomic(path, b'\x00\xff')
+    with open(path, 'rb') as f:
+      self.assertEqual(f.read(), b'\x00\xff')
+
+
+class CNumColumnsTests(unittest.TestCase):
+  """GetNumColumns: the most common number of bars in a part sets the
+  chord chart's columns; ties prefer four bars a line"""
+
+  def _Parts(self, *counts):
+    return [['G'] * n for n in counts]
+
+  def test_most_common_count(self):
+    self.assertEqual(tunejam.GetNumColumns(self._Parts(8, 8, 7)), 4)
+    self.assertEqual(tunejam.GetNumColumns(self._Parts(10, 10, 8)), 5)
+    self.assertEqual(tunejam.GetNumColumns(self._Parts(6, 6, 8)), 3)
+    self.assertEqual(tunejam.GetNumColumns(self._Parts(7, 7, 8)), 7)
+
+  def test_repeat_marks_not_counted(self):
+    self.assertEqual(tunejam.GetNumColumns([['|:'] + ['G'] * 10 + [':|']]), 5)
+
+  def test_ties_prefer_four_bars_a_line(self):
+    # st_patricks_day: parts of 14, 8 and 5 bars
+    self.assertEqual(tunejam.GetNumColumns(self._Parts(14, 8, 5)), 4)
+    self.assertEqual(tunejam.GetNumColumns(self._Parts(7, 8)), 4)
+    self.assertEqual(tunejam.GetNumColumns(self._Parts(8, 7)), 4)
+    self.assertEqual(tunejam.GetNumColumns(self._Parts(6, 10)), 5)
+    self.assertEqual(tunejam.GetNumColumns(self._Parts(6, 7)), 3)
+
+  def test_integer_columns(self):
+    for counts in ((6,), (14,), (7,), (3, 3)):
+      self.assertIsInstance(tunejam.GetNumColumns(self._Parts(*counts)), int, counts)
+
+  def test_no_parts(self):
+    self.assertEqual(tunejam.GetNumColumns([]), 5)
+
+
+class CSetBuilderSectionTests(CWebTestBase):
+  """A tune of several types is listed once in the set builder, under the
+  first of its types in kSections order, whatever order the files are
+  read in"""
+
+  def test_multi_type_tune_listed_under_first_section(self):
+    self._Tune('boat', title='Boat Song', klass='air,jig')
+    self._Tune('reel1', title='Plain Reel')
+    body = self.fClient.get('/sets/').get_data(as_text=True)
+    self.assertEqual(body.count('id="tune_boat"'), 1)
+    self.assertIn('class="ui-state-default jig" id="tune_boat"', body)
 
 
 class CDataFileModeTests(unittest.TestCase):

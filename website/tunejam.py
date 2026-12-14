@@ -1,4 +1,4 @@
-#!/home/maint/music/bin/python
+#!/home/maint/music/py3/bin/python3
 #coding:utf-8
 import sys, os
 import time
@@ -6,12 +6,14 @@ import struct
 import re
 import json
 import glob
-from html import *
+from htmlgen import *
 import tempfile
 import datetime
 import random
 import collections
 import hashlib
+import hmac
+import secrets
 import smtplib
 from email.mime.text import MIMEText
 
@@ -35,22 +37,17 @@ from datetime import timedelta
 from flask import Flask, Response, request, send_file, make_response, redirect, session, jsonify, abort, g
 
 class CTuneJamFlask(Flask):
-  """Flask 0.10 logs an unhandled exception through a handler that writes
-  only when app.debug is set, so in production a 500 left no trace.
-  Write its traceback to stderr, the Apache error log under CGI (never
-  stdout, which is the response).  The client still gets the bare 500."""
+  """Write an unhandled exception's traceback to stderr, the Apache error
+  log under CGI (never stdout, which is the response), whatever logging
+  is set up.  The client still gets the bare 500."""
 
   def log_exception(self, exc_info):
     import traceback
     try:
       where = '%s %s' % (request.method, request.path)
-      if isinstance(where, unicode):
-        where = where.encode('utf-8')
     except Exception:
       where = '(unknown request)'
     tb = ''.join(traceback.format_exception(*exc_info))
-    if isinstance(tb, unicode):
-      tb = tb.encode('utf-8')
     sys.stderr.write('tunejam: exception on %s\n%s' % (where, tb))
     sys.stderr.flush()
 
@@ -75,11 +72,11 @@ def _LoadOrCreateSecretKey(path=kSecretKeyFile):
     dirname = os.path.dirname(path)
     if not os.path.isdir(dirname):
       os.makedirs(dirname)
-    tmp = '%s.%d.%s.tmp' % (path, os.getpid(), os.urandom(4).encode('hex'))
+    tmp = '%s.%d.%s.tmp' % (path, os.getpid(), secrets.token_hex(4))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
     try:
       with os.fdopen(fd, 'w') as f:
-        f.write(os.urandom(32).encode('hex') + '\n')
+        f.write(secrets.token_hex(32) + '\n')
       try:
         os.link(tmp, path)
       except OSError as e:
@@ -88,7 +85,7 @@ def _LoadOrCreateSecretKey(path=kSecretKeyFile):
           raise
     finally:
       os.unlink(tmp)
-  with open(path) as f:
+  with utils.OpenText(path) as f:
     key = f.read().strip()
   if len(key) < kSecretKeyMinLength:
     raise RuntimeError('Secret key file %s is too short; delete it to make a new key' % path)
@@ -100,7 +97,7 @@ app.permanent_session_lifetime = timedelta(days=30)
 
 # Recording upload limits
 kMaxRecordingSize = 20 * 1024 * 1024  # 20 MB
-kFfmpegPath = '/usr/bin/ffmpeg' if sys.platform == 'linux2' else '/usr/local/bin/ffmpeg'
+kFfmpegPath = '/usr/bin/ffmpeg' if sys.platform.startswith('linux') else '/usr/local/bin/ffmpeg'
 app.config['MAX_CONTENT_LENGTH'] = kMaxRecordingSize
 
 @app.errorhandler(utils.CLineBreakError)
@@ -129,7 +126,7 @@ try:
     ['git', 'rev-parse', '--short', 'HEAD'],
     cwd=os.path.dirname(os.path.abspath(__file__)),
     stderr=_sp.STDOUT
-  ).strip()
+  ).decode('ascii', 'replace').strip()
 except Exception:
   kCacheBust = kSiteVersion
 
@@ -196,8 +193,7 @@ def _check_banned():
 #
 # The session cookie is HttpOnly (Flask's default), SameSite=Lax, and
 # Secure whenever the request came over https (so the plain-http dev
-# server and any http fallback still work).  Flask 0.10 knows nothing of
-# SameSite, so it is appended to the Set-Cookie header here.
+# server and any http fallback still work).
 #
 # Every POST must carry the session's CSRF token, as the csrf_token form
 # field or the X-CSRF-Token header.  Pages get it without each form or
@@ -218,22 +214,9 @@ class CSessionInterface(SecureCookieSessionInterface):
     except RuntimeError:
       return False
 
-  def save_session(self, app, session, response):
-    SecureCookieSessionInterface.save_session(self, app, session, response)
-    name = app.session_cookie_name + '='
-    cookies = response.headers.getlist('Set-Cookie')
-    if any(c.startswith(name) for c in cookies):
-      fixed = []
-      for c in cookies:
-        if c.startswith(name) and 'samesite=' not in c.lower():
-          c += '; SameSite=Lax'
-        fixed.append(c)
-      del response.headers['Set-Cookie']
-      for c in fixed:
-        response.headers.add('Set-Cookie', c)
-
 app.session_interface = CSessionInterface()
 app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
 kCSRFField = 'csrf_token'
 kCSRFHeader = 'X-CSRF-Token'
@@ -261,18 +244,15 @@ def GetCSRFToken():
   """The session's CSRF token, made on first use."""
   token = session.get(kCSRFField)
   if not token:
-    token = os.urandom(24).encode('hex')
+    token = secrets.token_hex(24)
     session[kCSRFField] = token
   return token
 
 def _TokensEqual(a, b):
   """Constant-time string comparison."""
-  if not isinstance(a, basestring) or not isinstance(b, basestring) or len(a) != len(b):
+  if not isinstance(a, str) or not isinstance(b, str):
     return False
-  diff = 0
-  for x, y in zip(str(a), str(b)):
-    diff |= ord(x) ^ ord(y)
-  return diff == 0
+  return hmac.compare_digest(a.encode('utf-8'), b.encode('utf-8'))
 
 def _CSRFFailure():
   msg = 'This page has expired: reload it and try again.'
@@ -319,7 +299,7 @@ def _inject_csrf(response):
   if response.direct_passthrough or response.status_code != 200 \
      or not (response.mimetype or '').startswith('text/html'):
     return response
-  body = response.get_data()
+  body = response.get_data(as_text=True)
   m = _kHeadRe.search(body)
   has_form = _kPostFormRe.search(body) is not None
   if not m and not has_form:
@@ -356,21 +336,12 @@ def _check_route_names():
       ok = bool(_kNameArgRe.match(value))
     elif name in _kSetArgs:
       ok = bool(_kSetArgRe.match(value))
-    elif name == 'spec':
-      # Free text (title=...): pass it on as UTF-8 bytes, like the tune
-      # and event titles read from the data files it is shown beside
-      if isinstance(value, unicode):
-        args[name] = value.encode('utf-8')
-      continue
     else:
+      # spec (free text: title=...) and <path:...> parts are checked or
+      # escaped where they are used
       continue
     if not ok:
       abort(404)
-    # Flask gives path parts as unicode.  These are ASCII, so pass them
-    # on as str: a page or message built from a unicode one turns
-    # unicode, and then fails to join with a non-ASCII title read from
-    # a data file as UTF-8 bytes
-    args[name] = str(value)
   return None
 
 @app.before_request
@@ -406,9 +377,9 @@ def _check_digest():
       try:
         import subprocess
         crontask = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'crontask.py')
-        subprocess.Popen(['/home/maint/music/bin/python2.7', crontask, '--digest-only'],
-                         stdout=open(os.devnull, 'w'),
-                         stderr=open(os.devnull, 'w'),
+        subprocess.Popen([sys.executable, crontask, '--digest-only'],
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL,
                          close_fds=True)
       except:
         pass
@@ -576,9 +547,7 @@ def index_type():
 
   parts = _index_header('type')
 
-  sections = tunes.keys()
-  sections.sort()
-  for section in sections:
+  for section in sorted(tunes):
     parts.append(CH(utils.kSectionTitles[section], 2, hclass='index-section'))
     group_items = []
     for title, tune in tunes[section]:
@@ -617,9 +586,7 @@ def index_meter():
         meter = "C, 2/4, and 4/4"
       time_sigs[meter].add((title, tuple([str(t) for t in title_html])))
       
-  times = time_sigs.keys()
-  times.sort()
-  for t in time_sigs:
+  for t in sorted(time_sigs):
     parts.append(CH(Esc(t), 2, hclass='index-section'))
     group_items = []
     tunes = time_sigs[t]
@@ -722,8 +689,8 @@ def index_title():
       title += ' - ' + obj.Type() + ' - ' + obj.GetKeyString()
       title_html = _index_title_html(obj, title)
       titles.append((title, title_html))
-      
-  titles.sort()
+
+  titles.sort(key=lambda item: item[0])
   group_items = []
   for title, title_html in titles:
     group_items.extend(title_html)
@@ -855,7 +822,7 @@ def index_sheet(stype='title'):
         parts.append(CBreak())
       parts.append(CH(Esc(author), 3))
       parts.append(CBreak())
-      for title, title_html in sorted(authors[author]):
+      for title, title_html in sorted(authors[author], key=lambda item: item[0]):
         parts.extend(title_html)
 
   elif stype == 'key':
@@ -876,7 +843,7 @@ def index_sheet(stype='title'):
         parts.append(CBreak())
       parts.append(CH(Esc(key), 3))
       parts.append(CBreak())
-      for title, title_html in sorted(keys[key]):
+      for title, title_html in sorted(keys[key], key=lambda item: item[0]):
         parts.extend(title_html)
 
   else:  # title
@@ -939,10 +906,9 @@ def dev():
     for n in s:
       title_txt, title_html = titles[n]
       retval.append((title_txt, title_html))
-    return sorted(retval)
-  
-  sections = tunes.keys()
-  sections.sort()
+    return sorted(retval, key=lambda item: item[0])
+
+  sections = sorted(tunes)
   no_recording = set()
   no_local = set()
   no_origin = set()
@@ -1060,7 +1026,7 @@ def dev():
         spec_path = os.path.join(utils.kDatabaseArchiveDir, fn)
         title = tune_name
         owner = None
-        with open(spec_path) as f:
+        with utils.OpenText(spec_path) as f:
           for line in f:
             if line.startswith('T:'):
               title = line[2:].strip()
@@ -1254,7 +1220,7 @@ def _ReadAllProfiles():
       continue
     path = os.path.join(kProfileDir, fn)
     profile = {}
-    with open(path) as f:
+    with utils.OpenText(path) as f:
       for line in f:
         line = line.strip()
         if '=' in line:
@@ -1909,9 +1875,9 @@ def admin_notifications_send_now():
     # Detached subprocess that outlives CGI process
     import subprocess
     crontask = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'crontask.py')
-    subprocess.Popen(['/home/maint/music/bin/python2.7', crontask, '--digest-only'],
-                     stdout=open(os.devnull, 'w'),
-                     stderr=open(os.devnull, 'w'),
+    subprocess.Popen([sys.executable, crontask, '--digest-only'],
+                     stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL,
                      close_fds=True)
   return json.dumps({'ok': True, 'message': 'Sending %d entries...' % pending})
 
@@ -2083,7 +2049,7 @@ def sets(spec=None, sid=None):
       import hashlib
       md5sum = hashlib.md5()
       for tune in tunes:
-        md5sum.update(tune)
+        md5sum.update(tune.encode('utf-8'))
       name = 'C-' + md5sum.hexdigest()
 
       if _print:
@@ -2487,10 +2453,7 @@ padding-bottom:0.5em;
     ('all', 'All')
   ]
 
-  keys = utils.kSectionTitles.keys()
-  keys.append('ax4')
-  keys.sort()
-  for key in keys:
+  for key in sorted(list(utils.kSectionTitles) + ['ax4']):
     if key == 'ax4':
       title = "All 2/4, 4/4, and C Time"
     else:
@@ -2513,7 +2476,14 @@ padding-bottom:0.5em;
   seen_tunes = set()
   all_tunes = []
   tunes = utils.GetTuneIndex(include_incomplete=True)
-  for section in tunes:
+  # In kSections order: a tune of several types (air,jig) is listed once,
+  # under the first of them in that order, whose class filters it
+  section_order = [name for name, title, class_name in utils.kSections]
+  def _section_key(section):
+    if section in section_order:
+      return (section_order.index(section), section)
+    return (len(section_order), section)
+  for section in sorted(tunes, key=_section_key):
     visible = True
     if filter == 'reel' and section not in ['reel', 'hornpipe', 'march', 'rag']:
       visible = False
@@ -2640,13 +2610,6 @@ def _process_history(form, original_wrapped=None):
   new_unwrapped = ' '.join(new_text.split())
   if original_wrapped:
     orig_unwrapped = ' '.join(original_wrapped.split())
-    # Ensure both sides are the same type for comparison (Python 2
-    # unicode vs bytes comparison silently fails on non-ASCII content)
-    if isinstance(orig_unwrapped, str) and isinstance(new_unwrapped, unicode):
-      try:
-        orig_unwrapped = orig_unwrapped.decode('utf-8')
-      except UnicodeDecodeError:
-        pass
     if new_unwrapped == orig_unwrapped:
       # No content change — preserve original wrapping
       return original_wrapped
@@ -7923,12 +7886,8 @@ def tune_edit(tune):
 
   return_url = SafeLocalPath(request.args.get('return'), None)
   if return_url:
-    import urllib
-    # As UTF-8 bytes: urllib.quote raises KeyError on non-ASCII unicode
-    # (a set title in the return path), and the page is UTF-8 bytes
-    if isinstance(return_url, unicode):
-      return_url = return_url.encode('utf-8')
-    save_action = '/tune/%s/save?return=%s' % (tune, urllib.quote(return_url, safe=''))
+    import urllib.parse
+    save_action = '/tune/%s/save?return=%s' % (tune, urllib.parse.quote(return_url, safe=''))
     cancel_url = return_url
   else:
     save_action = '/tune/%s/save' % tune
@@ -8987,7 +8946,7 @@ def _build_tune_form(obj, tune, heading, save_action, cancel_url):
   if not chord_parts:
     ttype = obj.klass.split(',')[0] if obj.klass else 'reel'
     defaults = utils.kDefaultsByType.get(ttype, utils.kDefaultsByType['reel'])
-    num_columns = defaults['measures'] / defaults['rows']
+    num_columns = defaults['measures'] // defaults['rows']
     for p in range(2):
       rows = []
       for r in range(defaults['rows']):
@@ -9785,15 +9744,12 @@ def _ResolveCheckUrl(url):
   allowed; curl_resolve_arg pins curl to the address checked here, so a
   second DNS lookup can't swap in a private one.  Raises CCheckUrlRefused."""
   import socket
-  import urlparse
-  if isinstance(url, unicode):
-    try:
-      url = url.encode('ascii')
-    except UnicodeEncodeError:
-      raise CCheckUrlRefused('Only plain ASCII URLs can be checked')
+  import urllib.parse
+  if not url.isascii():
+    raise CCheckUrlRefused('Only plain ASCII URLs can be checked')
   if any(ord(c) <= 32 or ord(c) == 127 for c in url):
     raise CCheckUrlRefused('URL contains spaces or control characters')
-  parts = urlparse.urlsplit(url)
+  parts = urllib.parse.urlsplit(url)
   scheme = parts.scheme.lower()
   if scheme not in ('http', 'https'):
     raise CCheckUrlRefused('Only http and https URLs can be checked')
@@ -9832,6 +9788,8 @@ def _CurlCheckUrl(url, resolve):
   proc = subprocess.Popen(args + ['--', url],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
   stdout, stderr = proc.communicate()
+  stdout = stdout.decode('utf-8', 'replace')
+  stderr = stderr.decode('utf-8', 'replace')
   fields = stdout.strip().split(' ', 1)
   code_str = fields[0]
   redirect_url = fields[1].strip() if len(fields) > 1 else ''
@@ -10298,9 +10256,7 @@ def get_all_books(metadata_only=True):
     book = fn[:-len('.book')]
     custom_books.append(utils.CBook(book, metadata_only=metadata_only))
     
-  def sort_custom(o1, o2):
-    return cmp(o1.subtitle, o2.subtitle)
-  custom_books.sort(sort_custom)
+  custom_books.sort(key=lambda book: book.subtitle)
   retval.extend(custom_books)
 
   return retval
@@ -13301,9 +13257,9 @@ def watch(sid, type=None):
     import hashlib
     md5sum = hashlib.md5()
     for tune in tunes:
-      md5sum.update(tune)
+      md5sum.update(tune.encode('utf-8'))
     name = 'C-' + md5sum.hexdigest()
-    
+
     parts.extend(CreateTuneSetHTML(tunes, type,
                                    set_spec=event.current_set, event_sid=sid))
 
@@ -13789,6 +13745,7 @@ def ajax_recording_upload():
        '-i', tmp_input_path, '-y', '-vn', '-q:a', '2', '-map', 'a', tmp_output_path],
       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     stdout, stderr = proc.communicate()
+    stderr = stderr.decode('utf-8', 'replace')
     if proc.returncode != 0:
       error_msg = stderr.strip()[-200:] if stderr.strip() else 'Conversion failed'
       return json.dumps({'ok': False, 'error': 'Audio conversion failed: ' + error_msg}), 500, {'Content-Type': 'application/json'}
@@ -13984,6 +13941,8 @@ def ajax_analyze():
   proc = subprocess.Popen(
     cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, env=env)
   stdout, stderr = proc.communicate()
+  stdout = stdout.decode('utf-8', 'replace')
+  stderr = stderr.decode('utf-8', 'replace')
 
   if proc.returncode != 0:
     try:
@@ -14760,7 +14719,7 @@ def _UnarchiveTune(tune_name):
 
 def _SpecFileOwner(path):
   """Read the owner (W: field) from a .spec file."""
-  with open(path) as f:
+  with utils.OpenText(path) as f:
     for line in f:
       if line.startswith('W:'):
         return line[2:].strip()
@@ -14894,35 +14853,17 @@ def _OneLineHeader(value):
   can't end the header and add others."""
   if value is None:
     return value
-  if isinstance(value, unicode):
-    pattern = u'[\r\n\x0b\x0c\x1c-\x1e\x85  ]+'
-  else:
-    pattern = '[\r\n\x0b\x0c\x1c-\x1e]+'
+  pattern = '[\r\n\x0b\x0c\x1c-\x1e\x85  ]+'
   return ' '.join(re.split(pattern, value)).strip()
-
-def _MailText(value):
-  """Return value as unicode, for a mail subject or body or a value
-  formatted into one.  Titles and names read from data files are UTF-8
-  bytes and request values unicode: formatting a non-ASCII value of one
-  kind into the other raises UnicodeDecodeError.  And the Linux send
-  script must get unicode, whose repr() Python 3 reads back as the same
-  text; the repr() of UTF-8 bytes reads back as mojibake."""
-  if value is None:
-    return u''
-  if isinstance(value, str):
-    return value.decode('utf-8', 'replace')
-  if not isinstance(value, unicode):
-    return unicode(value)
-  return value
 
 def _SendEmail(to_email, subject, body, job_id=None):
   """Send an email via SMTP.
-  On Linux, shells out to system Python 3 for SSL support since the
-  Python 2.7 virtualenv lacks it.
+  On Linux, shells out to the system Python 3 (which the Python 2.7
+  virtualenv needed for SSL; step 13 of the Python 3 plan sends from
+  this process instead).
   If job_id is provided (Linux only): writes status to a job file and
   does not wait for the subprocess — it outlives the CGI process."""
-  subject = _OneLineHeader(_MailText(subject))
-  body = _MailText(body)
+  subject = _OneLineHeader(subject)
   utils.CheckSingleLine(to_email, 'email address')
   config = ReadEmailConfig()
   if not config.get('host'):
@@ -14932,7 +14873,7 @@ def _SendEmail(to_email, subject, body, job_id=None):
 
   if sys.platform == 'darwin':
     from email.header import Header
-    msg = MIMEText(body.encode('utf-8'), 'plain', 'utf-8')
+    msg = MIMEText(body, 'plain', 'utf-8')
     msg['Subject'] = Header(subject, 'utf-8')
     msg['From'] = from_addr
     msg['To'] = to_email
@@ -14961,7 +14902,7 @@ server.quit()
        from_addr, to_email)
     if job_id:
       status_path = os.path.join(kEmailJobsDir, job_id + '.status')
-      with open(status_path, 'w') as f:
+      with utils.OpenText(status_path, 'w') as f:
         f.write('{"status":"sending"}')
       script = """
 import json
@@ -14983,14 +14924,13 @@ except Exception as e:
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
       out, err = proc.communicate()
       if proc.returncode != 0:
-        raise Exception('Email send failed: %s' % err)
+        raise Exception('Email send failed: %s' % err.decode('utf-8', 'replace'))
 
 def _SendEmailsAsync(recipients, subject, body):
   """Send email to multiple recipients via a single detached subprocess.
   Returns a job_id for status polling. On macOS, sends synchronously
   and returns None."""
-  subject = _OneLineHeader(_MailText(subject))
-  body = _MailText(body)
+  subject = _OneLineHeader(subject)
   for email in recipients:
     utils.CheckSingleLine(email, 'email address')
   if sys.platform == 'darwin':
@@ -15006,7 +14946,7 @@ def _SendEmailsAsync(recipients, subject, body):
   import uuid
   job_id = uuid.uuid4().hex
   status_path = os.path.join(kEmailJobsDir, job_id + '.status')
-  with open(status_path, 'w') as f:
+  with utils.OpenText(status_path, 'w') as f:
     f.write('{"status":"sending"}')
 
   import subprocess
@@ -15058,7 +14998,7 @@ def ajax_email_status(job_id):
     return json.dumps({'status': 'sent'})
 
   try:
-    with open(status_path, 'r') as f:
+    with utils.OpenText(status_path) as f:
       data = json.load(f)
   except:
     return json.dumps({'status': 'sending'})
@@ -15092,12 +15032,11 @@ def _SendPublishRequestNotification(event_sid, event_title, requestor_email):
     base_url = 'http://music.cambridgeny.net'
 
   admin_url = '%s%s' % (base_url, kAdminRoute)
-  name = _MailText(GetDisplayName(requestor_email))
-  event_title = _MailText(event_title)
-  body = (u'%s (%s) has requested to publish the event "%s".\n\n'
-          u'Review the request on the admin page:\n%s\n'
-          % (name, _MailText(requestor_email), event_title, admin_url))
-  subject = u'Publish Request: %s' % event_title
+  name = GetDisplayName(requestor_email)
+  body = ('%s (%s) has requested to publish the event "%s".\n\n'
+          'Review the request on the admin page:\n%s\n'
+          % (name, requestor_email, event_title, admin_url))
+  subject = 'Publish Request: %s' % event_title
   _SendEmailsAsync(GetAdminEmails(), subject, body)
 
 def _SendDecisionMail(what, recipient, send, *args):
@@ -15114,7 +15053,7 @@ def _SendDecisionMail(what, recipient, send, *args):
     send(*args, job_id=job_id)
   except Exception as e:
     sys.stderr.write('%s email failed: %r\n' % (what, e))
-    return None, u'The email to %s could not be sent.' % _MailText(recipient)
+    return None, 'The email to %s could not be sent.' % recipient
   return job_id, None
 
 def _SendPublishApproval(requestor_email, event_title, event_sid, job_id=None):
@@ -15124,10 +15063,9 @@ def _SendPublishApproval(requestor_email, event_title, event_sid, job_id=None):
   else:
     base_url = 'http://music.cambridgeny.net'
   event_url = '%s/event/%s' % (base_url, event_sid)
-  event_title = _MailText(event_title)
-  body = (u'Your event "%s" has been approved and is now public on '
-          u'Cambridge NY Traditional Music.\n\n%s\n' % (event_title, event_url))
-  subject = u'Event Published: %s' % event_title
+  body = ('Your event "%s" has been approved and is now public on '
+          'Cambridge NY Traditional Music.\n\n%s\n' % (event_title, event_url))
+  subject = 'Event Published: %s' % event_title
   _SendEmail(requestor_email, subject, body, job_id=job_id)
 
 def _SendPublishDenial(requestor_email, event_title, event_sid, admin_notes, job_id=None):
@@ -15137,11 +15075,10 @@ def _SendPublishDenial(requestor_email, event_title, event_sid, admin_notes, job
   else:
     base_url = 'http://music.cambridgeny.net'
   event_url = '%s/event/%s' % (base_url, event_sid)
-  event_title = _MailText(event_title)
-  body = u'Your request to publish the event "%s" was not approved.\n\n%s\n' % (event_title, event_url)
+  body = 'Your request to publish the event "%s" was not approved.\n\n%s\n' % (event_title, event_url)
   if admin_notes:
-    body += u'\nNotes from admin:\n%s\n' % _MailText(admin_notes)
-  subject = u'Publish Request Denied: %s' % event_title
+    body += '\nNotes from admin:\n%s\n' % admin_notes
+  subject = 'Publish Request Denied: %s' % event_title
   _SendEmail(requestor_email, subject, body, job_id=job_id)
 
 def _SendEditorRequestNotification(requestor_email):
@@ -15153,11 +15090,11 @@ def _SendEditorRequestNotification(requestor_email):
     base_url = 'http://music.cambridgeny.net'
 
   admin_url = '%s%s' % (base_url, kAdminRoute)
-  name = _MailText(GetDisplayName(requestor_email))
-  body = (u'%s (%s) has requested global editing permissions.\n\n'
-          u'Review the request on the admin page:\n%s\n'
-          % (name, _MailText(requestor_email), admin_url))
-  subject = u'Editor Request: %s' % name
+  name = GetDisplayName(requestor_email)
+  body = ('%s (%s) has requested global editing permissions.\n\n'
+          'Review the request on the admin page:\n%s\n'
+          % (name, requestor_email, admin_url))
+  subject = 'Editor Request: %s' % name
   return _SendEmailsAsync(GetAdminEmails(), subject, body)
 
 def _SendEditorApproval(requestor_email, job_id=None):
@@ -15171,7 +15108,7 @@ def _SendEditorDenial(requestor_email, admin_notes, job_id=None):
   """Notify a user that their editor request was denied."""
   body = 'Your request for global editing permissions on Cambridge NY Traditional Music was not approved.\n'
   if admin_notes:
-    body += u'\nNotes from admin:\n%s\n' % _MailText(admin_notes)
+    body += '\nNotes from admin:\n%s\n' % admin_notes
   subject = 'Editor Request Denied'
   _SendEmail(requestor_email, subject, body, job_id=job_id)
 
@@ -15203,7 +15140,7 @@ def profile_confirm_email(token):
     ]
     return PageWrapper(parts, 'event', show_eye_candy=False)
 
-  with open(path) as f:
+  with utils.OpenText(path) as f:
     lines = f.read().strip().split('\n')
   os.remove(path)
   if len(lines) < 4:
@@ -15310,7 +15247,7 @@ def _UpdateEmailConfigForChange(old_email, new_email):
   utils.CheckSingleLine(new_email, 'email address')
   if not os.path.exists(kEmailConf):
     return
-  with open(kEmailConf) as f:
+  with utils.OpenText(kEmailConf) as f:
     content = f.read()
   old_lower = old_email.lower()
   changed = False
@@ -15331,7 +15268,7 @@ def _UpdateEmailConfigForChange(old_email, new_email):
     else:
       new_lines.append(line)
   if changed:
-    with open(kEmailConf, 'w') as f:
+    with utils.OpenText(kEmailConf, 'w') as f:
       f.write('\n'.join(new_lines))
 
 def ReadEmailConfig():
@@ -15339,7 +15276,7 @@ def ReadEmailConfig():
   config = {}
   if not os.path.exists(kEmailConf):
     return config
-  with open(kEmailConf) as f:
+  with utils.OpenText(kEmailConf) as f:
     for line in f:
       line = line.strip()
       if '=' in line and not line.startswith('#'):
@@ -15353,7 +15290,7 @@ def WriteEmailConfig(key, value):
   utils.CheckSingleLine(value, 'email list')
   if not os.path.exists(kEmailConf):
     return
-  with open(kEmailConf) as f:
+  with utils.OpenText(kEmailConf) as f:
     content = f.read()
   new_lines = []
   found = False
@@ -15366,7 +15303,7 @@ def WriteEmailConfig(key, value):
       new_lines.append(line)
   if not found:
     new_lines.append('%s=%s' % (key, value))
-  with open(kEmailConf, 'w') as f:
+  with utils.OpenText(kEmailConf, 'w') as f:
     f.write('\n'.join(new_lines))
 
 # Publish request storage
@@ -15379,10 +15316,10 @@ def CreatePublishRequest(event_sid, requestor_email):
   utils.CheckSingleLine(event_sid, 'event id')
   utils.CheckSingleLine(requestor_email, 'email address')
   path = os.path.join(kPublishRequestDir, event_sid + '.req')
-  with open(path, 'w') as f:
+  with utils.OpenText(path, 'w') as f:
     f.write('event_sid:%s\n' % event_sid)
     f.write('requestor:%s\n' % requestor_email.lower())
-    f.write('timestamp:%s\n' % time.time())
+    f.write('timestamp:%s\n' % utils.FloatText(time.time()))
 
 def ReadPublishRequest(event_sid):
   """Read a publish request. Returns dict or None."""
@@ -15390,7 +15327,7 @@ def ReadPublishRequest(event_sid):
   if not os.path.exists(path):
     return None
   data = {}
-  with open(path) as f:
+  with utils.OpenText(path) as f:
     for line in f:
       line = line.strip()
       if ':' in line:
@@ -15451,9 +15388,9 @@ def CreateEditorRequest(email):
   """Create an editor permission request file."""
   utils.CheckSingleLine(email, 'email address')
   path = _EditorRequestPath(email)
-  with open(path, 'w') as f:
+  with utils.OpenText(path, 'w') as f:
     f.write('email:%s\n' % email.lower())
-    f.write('timestamp:%s\n' % time.time())
+    f.write('timestamp:%s\n' % utils.FloatText(time.time()))
 
 def ReadEditorRequest(email):
   """Read an editor request. Returns dict or None."""
@@ -15461,7 +15398,7 @@ def ReadEditorRequest(email):
   if not os.path.exists(path):
     return None
   data = {}
-  with open(path) as f:
+  with utils.OpenText(path) as f:
     for line in f:
       line = line.strip()
       if ':' in line:
@@ -15477,7 +15414,7 @@ def ReadAllEditorRequests():
       continue
     path = os.path.join(kEditorRequestDir, fn)
     data = {}
-    with open(path) as f:
+    with utils.OpenText(path) as f:
       for line in f:
         line = line.strip()
         if ':' in line:
@@ -15624,12 +15561,8 @@ if not os.path.exists(kProfileDir):
   os.makedirs(kProfileDir)
 
 def _ProfileHash(email):
-  """Return MD5 hex digest for an email, used as profile identifier in URLs.
-  The email may be unicode (from a request) or UTF-8 bytes (read from an
-  .evt or .profile file): both give the same hash, lowercased as unicode,
-  so a non-ASCII address neither fails to encode nor hashes two ways."""
-  if isinstance(email, str):
-    email = email.decode('utf-8', 'replace')
+  """Return MD5 hex digest for an email, used as profile identifier in URLs:
+  of the address lowercased, as UTF-8."""
   return hashlib.md5(email.lower().encode('utf-8')).hexdigest()
 
 def _ProfilePath(email):
@@ -15641,7 +15574,7 @@ def GetOrCreateProfile(email):
   path = _ProfilePath(email)
   if os.path.exists(path):
     profile = {}
-    with open(path) as f:
+    with utils.OpenText(path) as f:
       for line in f:
         line = line.strip()
         if '=' in line:
@@ -15660,12 +15593,9 @@ def _WriteProfile(profile):
     utils.CheckSingleLine(key, 'profile field name')
     utils.CheckSingleLine(val, 'display name' if key == 'display_name' else 'profile %s' % key)
   path = _ProfilePath(profile['email'])
-  with open(path, 'w') as f:
+  with utils.OpenText(path, 'w') as f:
     for key, val in items:
-      line = '%s=%s\n' % (key, val)
-      if isinstance(line, unicode):
-        line = line.encode('utf-8')  # JSON gives unicode; a non-ASCII name crashed here
-      f.write(line)
+      f.write('%s=%s\n' % (key, val))
 
 def GetDisplayName(email):
   """Return display name for email, or 'Anonymous'."""
@@ -15691,7 +15621,7 @@ def _ReadNotes(email):
   if not os.path.exists(path):
     return []
   try:
-    with open(path) as f:
+    with utils.OpenText(path) as f:
       return json.loads(f.read())
   except (ValueError, IOError):
     return []
@@ -15699,7 +15629,7 @@ def _ReadNotes(email):
 def _WriteNotes(email, notes):
   """Save notes array to JSON file."""
   path = _NotesPath(email)
-  with open(path, 'w') as f:
+  with utils.OpenText(path, 'w') as f:
     f.write(json.dumps(notes, indent=1))
 
 def _AddNote(email, target_type, target_id, text):
@@ -15743,7 +15673,7 @@ def _EmailFromHash(md5_hash):
   path = os.path.join(kProfileDir, md5_hash + '.profile')
   if not os.path.exists(path):
     return None
-  with open(path) as f:
+  with utils.OpenText(path) as f:
     for line in f:
       line = line.strip()
       if line.startswith('email='):
@@ -15763,7 +15693,7 @@ def GetNotesForTarget(target_type, target_id, viewer_email):
       continue
     is_own = viewer_email and viewer_email.lower() == owner_email.lower()
     try:
-      with open(path) as f:
+      with utils.OpenText(path) as f:
         notes = json.loads(f.read())
     except (ValueError, IOError):
       continue
@@ -15787,11 +15717,11 @@ def SafeLocalPath(target, default='/'):
   it must start with one '/', and holds no backslash ('/\\evil.com' is
   '//evil.com' to browsers) and no control character, which browsers
   strip before reading the URL."""
-  if not target or not isinstance(target, basestring):
+  if not target or not isinstance(target, str):
     return default
   if not target.startswith('/') or target.startswith('//'):
     return default
-  if '\\' in target or re.search(u'[\x00-\x1f\x7f]', target):
+  if '\\' in target or re.search('[\x00-\x1f\x7f]', target):
     return default
   return target
 
@@ -15810,11 +15740,11 @@ def GenerateToken(email, target, login_type):
   utils.CheckSingleLine(email, 'email address')
   utils.CheckSingleLine(target, 'login target')
   utils.CheckSingleLine(login_type, 'login type')
-  raw ='%s-%s-%s' % (email, time.time(), os.urandom(16).encode('hex'))
+  raw ='%s-%s-%s' % (email, time.time(), secrets.token_hex(16))
   token = hashlib.sha256(raw.encode('utf-8')).hexdigest()
   path = os.path.join(kTokenDir, token + '.token')
-  with open(path, 'w') as f:
-    f.write('%s\n%s\n%s\n%s\n' % (email, target, time.time(), login_type))
+  with utils.OpenText(path, 'w') as f:
+    f.write('%s\n%s\n%s\n%s\n' % (email, target, utils.FloatText(time.time()), login_type))
   return token
 
 def ValidateToken(token):
@@ -15827,7 +15757,7 @@ def ValidateToken(token):
   path = os.path.join(kTokenDir, token + '.token')
   if not os.path.exists(path):
     return None
-  with open(path) as f:
+  with utils.OpenText(path) as f:
     content = f.read()
   os.remove(path)
   if not content.endswith('\n'):
@@ -15852,7 +15782,7 @@ def CleanExpiredTokens():
       continue
     path = os.path.join(kTokenDir, fn)
     try:
-      with open(path) as f:
+      with utils.OpenText(path) as f:
         lines = f.read().strip().split('\n')
       if len(lines) >= 3:
         created = float(lines[2])
@@ -15888,14 +15818,14 @@ def LogLogin(action, email, level=None):
   # Truncate if over limit: keep the last half
   try:
     if os.path.exists(kLoginLog) and os.path.getsize(kLoginLog) > kLoginLogMaxBytes:
-      with open(kLoginLog, 'r') as f:
+      with utils.OpenText(kLoginLog) as f:
         data = f.read()
-      with open(kLoginLog, 'w') as f:
+      with utils.OpenText(kLoginLog, 'w') as f:
         f.write(data[len(data) // 2:])
   except:
     pass
 
-  with open(kLoginLog, 'a') as f:
+  with utils.OpenText(kLoginLog, 'a') as f:
     f.write(line)
 
 kRateLimitFile = os.path.join(kConfigDir, 'rate-limits.json')
@@ -15954,7 +15884,7 @@ def IsRateLimited(email):
   user_login = 0
   global_count = 0
   try:
-    with open(kLoginLog, 'r') as f:
+    with utils.OpenText(kLoginLog) as f:
       for line in f:
         parts = line.split('  ', 1)
         if len(parts) < 2:
@@ -16003,14 +15933,11 @@ def LogNotification(category, message):
     return
   timestamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())
   line = '%s|%s|%s\n' % (timestamp, category, message)
-  if isinstance(line, unicode):
-    # A message built from form values (unicode); the log is UTF-8 bytes
-    line = line.encode('utf-8')
   try:
     cutoff = time.time() - 14 * 86400  # 2 weeks
     if os.path.exists(kNotificationLog) and os.path.getsize(kNotificationLog) > kNotificationLogMaxBytes:
       kept = []
-      with open(kNotificationLog, 'r') as f:
+      with utils.OpenText(kNotificationLog) as f:
         for existing in f:
           parts = existing.split('|', 1)
           try:
@@ -16019,11 +15946,11 @@ def LogNotification(category, message):
               kept.append(existing)
           except:
             kept.append(existing)
-      with open(kNotificationLog, 'w') as f:
+      with utils.OpenText(kNotificationLog, 'w') as f:
         f.writelines(kept)
   except:
     pass
-  with open(kNotificationLog, 'a') as f:
+  with utils.OpenText(kNotificationLog, 'a') as f:
     f.write(line)
 
 def _ReadNotificationsSince(since_ts):
@@ -16032,7 +15959,7 @@ def _ReadNotificationsSince(since_ts):
     return []
   results = []
   try:
-    with open(kNotificationLog, 'r') as f:
+    with utils.OpenText(kNotificationLog) as f:
       for line in f:
         line = line.rstrip('\n')
         parts = line.split('|', 2)
@@ -16061,7 +15988,7 @@ def _GetLastNotificationSent():
 def _SetLastNotificationSent(ts):
   """Write last-sent timestamp to file."""
   with open(kNotificationLastSent, 'w') as f:
-    f.write(str(ts))
+    f.write(utils.FloatText(ts))
 
 def _GetLastNotificationRead():
   """Read last-read cursor timestamp from file, default 0.0."""
@@ -16076,7 +16003,7 @@ def _GetLastNotificationRead():
 def _SetLastNotificationRead(ts):
   """Write last-read cursor timestamp to file."""
   with open(kNotificationLastRead, 'w') as f:
-    f.write(str(ts))
+    f.write(utils.FloatText(ts))
 
 def IsNotificationsEnabled(email):
   """Check if notification digest is enabled for an admin user."""
@@ -16199,13 +16126,9 @@ def _SendNotificationDigest():
 def _EventContentHash(event):
   """Short hash of what an event page shows besides the current set, so
   a viewer's page reloads when it changes.  The event page and
-  /ajax/event/<sid>/current must compute it the same way.  Values read
-  from the .evt file are UTF-8 byte strings and ones just set from a
-  request are unicode: encode each part, as joining a non-ASCII byte
-  string to unicode raises UnicodeDecodeError."""
+  /ajax/event/<sid>/current must compute it the same way."""
   parts = [event.title, event.description or ''] + list(event.sets)
-  parts = [p.encode('utf-8') if isinstance(p, unicode) else p for p in parts]
-  return hashlib.md5('\n'.join(parts)).hexdigest()[:8]
+  return hashlib.md5('\n'.join(parts).encode('utf-8')).hexdigest()[:8]
 
 def EventReloader(sid, editor=False):
 
@@ -16784,12 +16707,8 @@ margin-top:0px;
       except utils.kDataErrors:
         pass
       if CanEditTune(tune_obj):
-        import urllib
-        # urllib.quote raises KeyError on non-ASCII unicode (a set title
-        # in the request path): quote the UTF-8 bytes
-        if isinstance(return_url, unicode):
-          return_url = return_url.encode('utf-8')
-        edit_url = '/tune/%s/edit?return=%s' % (tune, urllib.quote(return_url, safe=''))
+        import urllib.parse
+        edit_url = '/tune/%s/edit?return=%s' % (tune, urllib.parse.quote(return_url, safe=''))
         any_editable = True
     parts.extend(CreateTuneHTML(tune, pagetype, metadata,
                                 suppress_add_note=bool(set_spec),
@@ -17434,8 +17353,6 @@ def _EscapeHTML(text):
   """Escape text for HTML text/attribute content."""
   if not text:
     return ''
-  if isinstance(text, unicode):
-    text = text.encode('utf-8')
   return (text.replace('&', '&amp;').replace('<', '&lt;')
               .replace('>', '&gt;').replace('"', '&quot;'))
 
@@ -17757,21 +17674,28 @@ def GetNumColumns(chords):
         continue
       count += 1
     counts[count] += 1
-  top_count = 0
-  top_freq = 0
-  for count, freq in counts.items():
-    if freq > top_freq:
-      top_freq = freq
-      top_count = count
-  count = top_count    
-  if count / 5 * 5 == count:
-    return 5
-  elif count / 4 * 4 == count:
-    return 4
-  elif count / 2 * 2 == count:
-    return count / 2
-  else:
-    return count
+
+  def columns(count):
+    if count % 5 == 0:
+      return 5
+    elif count % 4 == 0:
+      return 4
+    elif count % 2 == 0:
+      return count // 2
+    else:
+      return count
+
+  def tie_rank(count):
+    """Among equally common bar counts, prefer four bars a line, then
+    five, then any even split, then the smaller count: a short or odd
+    part (a 7-bar B part beside an 8-bar A part) is the exception.
+    Python 2's dict order happened to choose much the same."""
+    cols = columns(count)
+    return (0 if cols == 4 else 1 if cols == 5 else 2 if count % 2 == 0 else 3, count)
+
+  if not counts:
+    return columns(0)
+  return columns(min(counts, key=lambda c: (-counts[c], tie_rank(c))))
     
 def ValidateChord(val):
   """Validate chord content.

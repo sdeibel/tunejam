@@ -7,7 +7,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from StringIO import StringIO
+from io import StringIO
 
 _src_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _src_dir)

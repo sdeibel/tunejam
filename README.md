@@ -4,6 +4,19 @@ This is a repository of fiddle tunes with a website for generating set sheets th
 melody reminders (two measures of each part) and chord charts. There are also recordings
 which are linked into the web content.
 
+## Running it
+
+The site runs on Python 3.11, in a venv beside `src/` (`music/py3`), with the packages
+pinned in `requirements.txt` (top-level ones in `requirements.in`):
+
+    python3.11 -m venv ../py3
+    ../py3/bin/pip install --require-hashes --only-binary :all: -r requirements.txt
+    ../py3/bin/python website/tunejam.py      # dev server on port 60080
+
+It also needs `abcm2ps` and `gs` in `../bin` (or on the PATH), and the data repo checked
+out as `../data`. In production Apache runs `website/tunejam.cgi`, and `deploy.sh`
+deploys; see `CLAUDE.md`. The last Python 2.7 version is tagged `py2-final`.
+
 ## Permissions Model
 
 There are four access levels: anonymous visitors, regular logged-in users, editors, and admins.

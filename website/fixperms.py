@@ -1,4 +1,4 @@
-#!/home/maint/music/bin/python2.7
+#!/home/maint/music/py3/bin/python3
 
 # Fix ownership and permissions on all data directories, and keep the code
 # in src/ and src/website/ out of apache's reach.

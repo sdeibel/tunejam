@@ -1,4 +1,4 @@
-#!/home/maint/music/bin/python2.7
+#!/home/maint/music/py3/bin/python3
 """List data files whose names fail utils.IsSafeName.
 
 Tunes and events are looked up by name, and a name failing IsSafeName is

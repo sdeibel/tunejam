@@ -1,4 +1,4 @@
-#!/home/maint/music/bin/python2.7
+#!/home/maint/music/py3/bin/python3
 
 # Crontasks for the CGI production version of the website
 #
@@ -41,7 +41,7 @@ def _get_last_book_regen():
 
 def _set_last_book_regen(ts):
   with open(kBookRegenLastRun, 'w') as f:
-    f.write(str(ts))
+    f.write(utils.FloatText(ts))
 
 def books_being_rebuilt():
   """Whether another live process is rebuilding books now"""

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Migration script for Active/Older events feature.
 
-Run with: ../bin/python2.7 migrate_events.py
+Run with: ../py3/bin/python migrate_events.py
 
 This script is idempotent -- safe to run multiple times.
 
