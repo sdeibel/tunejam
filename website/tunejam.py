@@ -98,6 +98,9 @@ def request_entity_too_large(error):
 
 kSiteVersion = '4.0'
 
+# The page types CreateTuneHTML can lay out: melody and chords, or either alone
+kPageTypes = ('both', 'notes', 'chords')
+
 # Cache-bust string for static assets — changes on every deploy
 import subprocess as _sp
 try:
@@ -2032,6 +2035,8 @@ def sets(spec=None, sid=None):
         subtitle = arg[len('subtitle='):].strip()
       elif arg.startswith('pagetype='):
         pagetype = arg[len('pagetype='):].strip()
+        if pagetype not in kPageTypes:
+          pagetype = 'both'
       elif arg.startswith('event='):
         sid = arg[len('event='):].strip()
         s = utils.CEvent(sid)
@@ -13222,7 +13227,9 @@ def watch(sid, type=None):
   
   if type is None:
     type = 'both'
-    
+  elif type not in kPageTypes:
+    abort(404)
+
   event = utils.CEvent(sid)
   event.ReadEvent()
 

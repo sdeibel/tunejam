@@ -1364,6 +1364,36 @@ class CSheetMusicPageTests(CWebTestBase):
     self.assertIsNone(obj.MakeSheetMusicPNGFile())
 
 
+class CPageTypeTests(CWebTestBase):
+  """/watch/<type>/<sid> and /sets/...&pagetype=... with a page type
+  CreateTuneHTML doesn't lay out"""
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    self._Tune(name='pt1', title='Page Type Reel')
+    event = self._Event()
+    event.sets = ['pt1']
+    event.current_set = 'pt1'
+    event.WriteEvent()
+
+  def test_watch_known_types(self):
+    for path in ('/watch/evt', '/watch/both/evt', '/watch/notes/evt', '/watch/chords/evt'):
+      resp = self.fClient.get(path)
+      self.assertEqual(resp.status_code, 200, path)
+      self.assertIn('Page Type Reel', resp.data, path)
+
+  def test_watch_unknown_type_is_404(self):
+    for path in ('/watch/set/evt', '/watch/x/evt'):
+      resp = self.fClient.get(path)
+      self.assertEqual(resp.status_code, 404, path)
+
+  def test_sets_unknown_pagetype_shows_both(self):
+    resp = self.fClient.get('/sets/pt1&pagetype=x&event=evt')
+    self.assertEqual(resp.status_code, 200)
+    self.assertIn('Page Type Reel', resp.data)
+    self.assertNotIn('pagetype=x', resp.data)
+
+
 class CQuietBookRegenerationTests(CWebTestBase):
   """The hourly cron (crontask.py --quiet) mails whatever it prints, so a
   book regeneration must print only real problems"""
