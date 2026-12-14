@@ -1206,6 +1206,61 @@ class CNonASCIIMixTests(CWebTestBase):
     self.assertEqual(subject[0].decode(subject[1]), u'Publish: ' + self.kText)
 
 
+class CDecisionMailTests(CWebTestBase):
+  """The admin's approve/deny of publish and editor requests: a mail
+  that fails before it starts sending must be reported, not given a job
+  id whose missing status file /ajax/email-status reads as sent."""
+
+  def setUp(self):
+    CWebTestBase.setUp(self)
+    for name in ('publish-requests', 'editor-requests', 'email-jobs'):
+      os.mkdir(os.path.join(self.fTmp, name))
+    self.fPatch.Set(tunejam, 'kPublishRequestDir', os.path.join(self.fTmp, 'publish-requests'))
+    self.fPatch.Set(tunejam, 'kEditorRequestDir', os.path.join(self.fTmp, 'editor-requests'))
+    self.fPatch.Set(tunejam, 'kEmailJobsDir', os.path.join(self.fTmp, 'email-jobs'))
+    self.fPatch.Set(tunejam, 'WriteEmailConfig', lambda key, value: None)
+    self.fPatch.Set(tunejam, 'IncrementPublishApprovals', lambda email: None)
+    self.fPatch.Set(tunejam.sys, 'platform', 'linux2')
+
+  def _PostJSON(self, path, data):
+    return json.loads(self._Post(path, data=json.dumps(data),
+                                 content_type='application/json').data)
+
+  def _Decide(self):
+    """Make each of the four decisions on a fresh request; return the
+    responses."""
+    self._LogIn('admin@example.com', 'admin')
+    results = []
+    for action in ('approve', 'deny'):
+      self._Event('evt', owner='reg@example.com', private=1)
+      tunejam.CreatePublishRequest('evt', 'reg@example.com')
+      results.append(self._PostJSON(tunejam.kAdminRoute + '/publish/' + action,
+                                    {'event_sid': 'evt', 'notes': 'n'}))
+      tunejam.CreateEditorRequest('reg@example.com')
+      results.append(self._PostJSON(tunejam.kAdminRoute + '/editor/' + action,
+                                    {'email': 'reg@example.com', 'notes': 'n'}))
+    return results
+
+  def test_failed_mail_is_reported(self):
+    def fail(*args, **kw):
+      raise Exception('Email not configured')
+    self.fPatch.Set(tunejam, '_SendEmail', fail)
+    for result in self._Decide():
+      self.assertTrue(result['ok'], result)
+      self.assertEqual(result['job_id'], None, result)
+      self.assertEqual(result['email_error'],
+                       'The email to reg@example.com could not be sent.')
+
+  def test_started_mail_gives_job_id(self):
+    results = self._Decide()
+    self.assertEqual(len(self.fMail), 4)
+    for result in results:
+      self.assertEqual(len(result['job_id']), 32, result)
+      self.assertEqual(result['email_error'], None, result)
+    self.assertEqual([kw['job_id'] for args, kw in self.fMail],
+                     [r['job_id'] for r in results])
+
+
 class CIndexPageTests(CWebTestBase):
 
   def test_tune_without_key_is_listed_on_key_indexes(self):

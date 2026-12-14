@@ -1132,6 +1132,20 @@ def _AdminPublishRequestsHTML(requests):
     var email = div.getAttribute('data-email');
     var msgEl = div.querySelector('.pub-msg');
 
+    // The decision is made: drop the row, unless its mail failed, when
+    // the row stays, without its buttons, to say so
+    function finishDecision(data, done) {
+      function settle(ok) {
+        if (ok) { div.remove(); hideIfEmpty(); return; }
+        var buttons = div.querySelectorAll('button');
+        for (var i = 0; i < buttons.length; i++) { buttons[i].remove(); }
+        msgEl.textContent = done + ' ' + msgEl.textContent;
+      }
+      if (data.email_error) { msgEl.textContent = data.email_error; settle(false); }
+      else if (data.job_id) { pollEmailStatus(data.job_id, msgEl, '', {onDone: settle}); }
+      else { settle(true); }
+    }
+
     if (e.target.classList.contains('pub-approve')) {
       msgEl.textContent = 'Approving...';
       fetch(adminRoute + '/publish/approve', {
@@ -1141,11 +1155,7 @@ def _AdminPublishRequestsHTML(requests):
       })
       .then(function(r) { return r.json(); })
       .then(function(data) {
-        if (data.ok) {
-          if (data.job_id) {
-            pollEmailStatus(data.job_id, msgEl, '', {onDone: function() { div.remove(); hideIfEmpty(); }});
-          } else { div.remove(); hideIfEmpty(); }
-        }
+        if (data.ok) { finishDecision(data, 'Approved.'); }
         else { msgEl.textContent = data.error || 'error'; }
       })
       .catch(function() { msgEl.textContent = 'request failed'; });
@@ -1182,11 +1192,7 @@ def _AdminPublishRequestsHTML(requests):
             })
             .then(function(r) { return r.json(); })
             .then(function(data) {
-              if (data.ok) {
-                if (data.job_id) {
-                  pollEmailStatus(data.job_id, msgEl, '', {onDone: function() { div.remove(); hideIfEmpty(); }});
-                } else { div.remove(); hideIfEmpty(); }
-              }
+              if (data.ok) { finishDecision(data, 'Denied.'); }
               else { msgEl.textContent = data.error || 'error'; }
             })
             .catch(function() { msgEl.textContent = 'request failed'; });
@@ -1510,7 +1516,7 @@ def _AdminUsersHTML(admin_emails, admin_names, editor_emails, editor_names):
         .then(function(r) { return r.json(); })
         .then(function(data) {
           if (data.ok) {
-            function finishApprove() {
+            function finishApprove(ok) {
               var label = li.querySelector('.editor-req-label');
               var approve = li.querySelector('.editor-approve-link');
               var deny = li.querySelector('.editor-deny-link');
@@ -1518,7 +1524,12 @@ def _AdminUsersHTML(admin_emails, admin_names, editor_emails, editor_names):
               if (label) label.remove();
               if (approve) approve.remove();
               if (deny) deny.remove();
-              if (msg2) msg2.remove();
+              // A failed mail's message stays, to tell the admin
+              if (msg2 && ok === false) {
+                msg2.style.color = '#c00';
+                msg2.textContent = 'Approved. ' + msg2.textContent;
+              }
+              else if (msg2) msg2.remove();
               var span = document.createElement('span');
               span.style.cssText = 'color:#690;font-size:0.85em';
               span.textContent = '(editor)';
@@ -1530,11 +1541,14 @@ def _AdminUsersHTML(admin_emails, admin_names, editor_emails, editor_names):
                 renderList('editor-user-list', data.emails, data.names);
               }
             }
-            if (data.job_id) {
+            if (data.email_error) {
+              if (msgEl) { msgEl.textContent = data.email_error; }
+              finishApprove(false);
+            } else if (data.job_id) {
               if (msgEl) { msgEl.textContent = 'Sending notification...'; }
               pollEmailStatus(data.job_id, msgEl || document.createElement('span'), '', {onDone: finishApprove});
             } else {
-              finishApprove();
+              finishApprove(true);
             }
           } else {
             if (msgEl) { msgEl.style.color = '#c00'; msgEl.textContent = data.error || 'error'; }
@@ -1578,7 +1592,7 @@ def _AdminUsersHTML(admin_emails, admin_names, editor_emails, editor_names):
       .then(function(r) { return r.json(); })
       .then(function(data) {
         if (data.ok) {
-          function finishDeny() {
+          function finishDeny(ok) {
             var label = li.querySelector('.editor-req-label');
             var approve = li.querySelector('.editor-approve-link');
             var deny = li.querySelector('.editor-deny-link');
@@ -1586,9 +1600,17 @@ def _AdminUsersHTML(admin_emails, admin_names, editor_emails, editor_names):
             if (label) label.remove();
             if (approve) approve.remove();
             if (deny) deny.remove();
-            if (msg) msg.remove();
+            // A failed mail's message stays, to tell the admin
+            if (msg && ok === false) {
+              msg.style.color = '#c00';
+              msg.textContent = 'Denied. ' + msg.textContent;
+            }
+            else if (msg) msg.remove();
           }
-          if (data.job_id) {
+          if (data.email_error) {
+            if (msgEl) { msgEl.textContent = data.email_error; }
+            finishDeny(false);
+          } else if (data.job_id) {
             pollEmailStatus(data.job_id, msgEl || document.createElement('span'), '', {onDone: finishDeny});
           } else {
             finishDeny();
@@ -1884,17 +1906,14 @@ def admin_publish_approve():
   event.WriteEvent()
   req = ReadPublishRequest(sid)
   DeletePublishRequest(sid)
-  job_id = None
+  job_id = email_error = None
   if req:
     IncrementPublishApprovals(req['requestor'])
-    import uuid
-    job_id = uuid.uuid4().hex if sys.platform != 'darwin' else None
-    try:
-      _SendPublishApproval(req['requestor'], event.title, sid, job_id=job_id)
-    except Exception as e:
-      sys.stderr.write('Publish approval email failed: %r\n' % e)
+    job_id, email_error = _SendDecisionMail('Publish approval', req['requestor'],
+                                            _SendPublishApproval, req['requestor'],
+                                            event.title, sid)
     LogNotification('admin', 'Publish approved: "%s" for %s by %s' % (event.title, req['requestor'], GetUserEmail() or 'anonymous'))
-  return json.dumps({'ok': True, 'job_id': job_id})
+  return json.dumps({'ok': True, 'job_id': job_id, 'email_error': email_error})
 
 @app.route(kAdminRoute + '/publish/deny', methods=['POST'])
 def admin_publish_deny():
@@ -1906,20 +1925,17 @@ def admin_publish_deny():
     return json.dumps({'ok': False, 'error': 'missing event_sid'})
   req = ReadPublishRequest(sid)
   DeletePublishRequest(sid)
-  job_id = None
+  job_id = email_error = None
   if req and not data.get('skip_email'):
     notes = data.get('notes', '')
     event = utils.CEvent(sid)
     event.ReadEvent()
-    import uuid
-    job_id = uuid.uuid4().hex if sys.platform != 'darwin' else None
-    try:
-      _SendPublishDenial(req['requestor'], event.title, sid, notes, job_id=job_id)
-    except Exception as e:
-      sys.stderr.write('Publish denial email failed: %r\n' % e)
+    job_id, email_error = _SendDecisionMail('Publish denial', req['requestor'],
+                                            _SendPublishDenial, req['requestor'],
+                                            event.title, sid, notes)
   if req:
     LogNotification('admin', 'Publish denied for %s by %s' % (req['requestor'], GetUserEmail() or 'anonymous'))
-  return json.dumps({'ok': True, 'job_id': job_id})
+  return json.dumps({'ok': True, 'job_id': job_id, 'email_error': email_error})
 
 @app.route(kAdminRoute + '/publish/ban', methods=['POST'])
 def admin_publish_ban():
@@ -1955,16 +1971,13 @@ def admin_editor_approve():
     editors.append(email)
     WriteEmailConfig('editor_emails', ','.join(editors))
   DeleteEditorRequest(email)
-  import uuid
-  job_id = uuid.uuid4().hex if sys.platform != 'darwin' else None
-  try:
-    _SendEditorApproval(email, job_id=job_id)
-  except Exception as e:
-    sys.stderr.write('Editor approval email failed: %r\n' % e)
+  job_id, email_error = _SendDecisionMail('Editor approval', email,
+                                          _SendEditorApproval, email)
   LogNotification('admin', 'Editor approved: %s by %s' % (email, GetUserEmail() or 'anonymous'))
   editors = GetEditorEmails()
   names = {e: GetDisplayName(e) for e in editors}
-  return json.dumps({'ok': True, 'emails': editors, 'names': names, 'job_id': job_id})
+  return json.dumps({'ok': True, 'emails': editors, 'names': names, 'job_id': job_id,
+                     'email_error': email_error})
 
 @app.route(kAdminRoute + '/editor/deny', methods=['POST'])
 def admin_editor_deny():
@@ -1975,17 +1988,13 @@ def admin_editor_deny():
   if not email:
     return json.dumps({'ok': False, 'error': 'missing email'})
   DeleteEditorRequest(email)
-  job_id = None
+  job_id = email_error = None
   if not data.get('skip_email'):
     notes = data.get('notes', '')
-    import uuid
-    job_id = uuid.uuid4().hex if sys.platform != 'darwin' else None
-    try:
-      _SendEditorDenial(email, notes, job_id=job_id)
-    except Exception as e:
-      sys.stderr.write('Editor denial email failed: %r\n' % e)
+    job_id, email_error = _SendDecisionMail('Editor denial', email,
+                                            _SendEditorDenial, email, notes)
   LogNotification('admin', 'Editor denied: %s by %s' % (email, GetUserEmail() or 'anonymous'))
-  return json.dumps({'ok': True, 'job_id': job_id})
+  return json.dumps({'ok': True, 'job_id': job_id, 'email_error': email_error})
 
 @app.route('/sets', methods=['GET', 'POST'])
 @app.route('/sets/')
@@ -15041,6 +15050,23 @@ def _SendPublishRequestNotification(event_sid, event_title, requestor_email):
           % (name, _MailText(requestor_email), event_title, admin_url))
   subject = u'Publish Request: %s' % event_title
   _SendEmailsAsync(GetAdminEmails(), subject, body)
+
+def _SendDecisionMail(what, recipient, send, *args):
+  """Send the mail telling a requestor an admin's decision, with
+  send(*args, job_id=...).  Returns (job_id, email_error): job_id to poll
+  /ajax/email-status with (None on macOS, which sends synchronously),
+  and email_error, a message for the admin, when the mail could not even
+  be started (formatting it, a bad address, no email config).  Then
+  job_id is None: no status file was written for it, and polling one
+  would answer "sent"."""
+  import uuid
+  job_id = uuid.uuid4().hex if sys.platform != 'darwin' else None
+  try:
+    send(*args, job_id=job_id)
+  except Exception as e:
+    sys.stderr.write('%s email failed: %r\n' % (what, e))
+    return None, u'The email to %s could not be sent.' % _MailText(recipient)
+  return job_id, None
 
 def _SendPublishApproval(requestor_email, event_title, event_sid, job_id=None):
   """Notify a user that their event has been published."""
