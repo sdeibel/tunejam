@@ -36,6 +36,24 @@ else
 fi
 echo ""
 
+# ── Remove Python 2's compiled files ─────────────────────────
+# Python 3 compiles into __pycache__/ and ignores a .pyc beside its
+# source, but imports one whose source is gone: Python 2's html.pyc, left
+# when html.py became htmlgen.py, shadows the standard library's html and
+# every request fails ("bad magic number in 'html'").  So remove every
+# .pyc beside the source, right after the pull; the rollback to py2-final
+# recompiles them with Python 2.
+
+for pyc in "$SCRIPT_DIR"/*.pyc "$SCRIPT_DIR"/website/*.pyc; do
+  if [ -e "$pyc" ]; then
+    if [ "$TEST_MODE" = true ]; then
+      echo "# Would remove $pyc"
+    else
+      rm -f -- "$pyc"
+    fi
+  fi
+done
+
 # ── Pull data repo ───────────────────────────────────────────
 
 # Data edits made on the server are committed first (see
