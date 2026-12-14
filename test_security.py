@@ -1660,6 +1660,35 @@ class CBookStalenessTests(CWebTestBase):
     utils.InvalidateTuneIndex()
     self.assertFalse(flipbook.CFlipBook()._GetCacheFile('.pdf')[1])
 
+  def test_new_abcm2ps_makes_renderings_stale(self):
+    # A new abcm2ps binary remakes tune, set and book renderings made with
+    # the old one, though no .spec or .abc changed
+    book = utils.CBook('testbook')
+    target = book.GeneratePDF(generate=True)
+    tune = utils.CTune('goodreel')
+    tune_target = tune.MakeNotesEPSFile()
+    tune_set = book.pages[0]
+    set_target = tune_set._GetCacheFile('.pdf')[0]
+    if not os.path.exists(set_target):
+      with open(set_target, 'w') as f:
+        f.write('set')
+    def up_to_date():
+      return (tune._GetCacheFile('notes.eps')[1],
+              tune_set._GetCacheFile('.pdf')[1],
+              utils.CBook('testbook')._GetCacheFile('.pdf')[1])
+    self.assertTrue(os.path.exists(tune_target))
+    self.assertEqual(up_to_date(), (True, True, True))
+    fake = os.path.join(self.fTmp, 'abcm2ps')
+    with open(fake, 'w') as f:
+      f.write('new')
+    self.fPatch.Set(utils, 'kExecutable', fake)
+    # An older binary changes nothing
+    when = os.stat(target).st_mtime
+    os.utime(fake, (when - 100, when - 100))
+    self.assertEqual(up_to_date(), (True, True, True))
+    os.utime(fake, (when + 100, when + 100))
+    self.assertEqual(up_to_date(), (False, False, False))
+
   def test_pdf_without_tune_list_is_stale(self):
     # As every PDF made before the list was kept: rebuilt once
     book = utils.CBook('testbook')

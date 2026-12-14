@@ -1010,6 +1010,8 @@ M:%(meter)s
         if not kUseCache:
             return fn, False
         
+        if IsRendererNewer(fn):
+            return fn, False
         spec_file = self._GetSpecFile()
         if IsFileNewer(spec_file, fn):
             return fn, False
@@ -1112,6 +1114,8 @@ class CTuneSet:
         if not os.path.exists(fn):
             return fn, False
         if not kUseCache:
+            return fn, False
+        if IsRendererNewer(fn):
             return fn, False
         
         for tune in self.tunes:
@@ -1424,6 +1428,8 @@ class CSheetPage:
         if not os.path.exists(fn):
             return fn, False
         if not kUseCache:
+            return fn, False
+        if IsRendererNewer(fn):
             return fn, False
         
         spec_file = self.tunes[0]._GetSpecFile()
@@ -1827,6 +1833,9 @@ class CBook:
                 saved = f.read()
             if saved != self._Contents():
                 return fn, False
+
+        if IsRendererNewer(fn):
+            return fn, False
 
         book_file = os.path.join(kDatabaseDir, self.name+'.book')
         if os.path.isfile(book_file) and IsFileNewer(book_file, fn):
@@ -2497,6 +2506,14 @@ def IsFileNewer(name1, name2):
     mod_time1 = os.stat(name1)[stat.ST_MTIME]
     mod_time2 = os.stat(name2)[stat.ST_MTIME]
     return (mod_time1 > mod_time2)
+
+def IsRendererNewer(fn):
+    """Whether the abcm2ps binary (kExecutable) is newer than cached file fn,
+    so a new abcm2ps remakes the EPS, PNG and PDF files made with the old
+    one.  Goes by the binary's mtime: install a new one without keeping
+    its build's mtime (no cp -p / install -p), or touch it afterwards."""
+
+    return IsFileNewer(kExecutable, fn)
     
 kCGI = False
 
